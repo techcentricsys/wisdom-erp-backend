@@ -15,9 +15,21 @@ async function bootstrap() {
     }),
   );
 
-  app.enableCors({ origin: process.env.CORS_ORIGIN ?? 'http://localhost:5173' });
+  const rawCors = process.env.CORS_ORIGIN?.trim();
+  const origin: boolean | string[] =
+    !rawCors || rawCors === '*'
+      ? true
+      : rawCors
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean);
 
-  await app.listen(process.env.PORT ?? 3000);
+  app.enableCors({
+    origin: Array.isArray(origin) && origin.length === 0 ? true : origin,
+    credentials: true,
+  });
+
+  await app.listen(Number(process.env.PORT) || 3000);
 }
 
 await bootstrap();

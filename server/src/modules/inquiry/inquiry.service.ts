@@ -149,15 +149,94 @@ export class InquiryService {
     return { success: true };
   }
 
+  private async syncMasterAccountsToInquiryTables() {
+    const [masterAccounts, existingCustomers, existingSuppliers] = await Promise.all([
+      this.prisma.masterAccount.findMany({
+        where: {
+          type: { in: ['Customer', 'Supplier', 'Salesperson', 'Commercial Person'] },
+          status: 'Active',
+        },
+      }),
+      this.prisma.customer.findMany({ select: { id: true, name: true, code: true, isActive: true } }),
+      this.prisma.supplier.findMany({ select: { id: true, name: true, code: true, isActive: true } }),
+    ]);
+
+    const customerNames = new Set(
+      existingCustomers.filter((c) => c.isActive).map((c) => c.name.trim().toLowerCase()),
+    );
+    const supplierNames = new Set(
+      existingSuppliers.filter((s) => s.isActive).map((s) => s.name.trim().toLowerCase()),
+    );
+
+    for (const acc of masterAccounts) {
+      const name = acc.name?.trim();
+      if (!name) continue;
+      const lower = name.toLowerCase();
+
+      if (acc.type === 'Customer' && !customerNames.has(lower)) {
+        customerNames.add(lower);
+        await this.prisma.customer
+          .create({
+            data: {
+              code: `${acc.code || 'CUS'}-${acc.id.slice(0, 6).toUpperCase()}`,
+              name,
+              email: acc.email ?? null,
+              phone: acc.phone ?? acc.mobile ?? null,
+              city: acc.city ?? null,
+              country: acc.originCountry ?? null,
+              taxNumber: acc.taxId ?? null,
+              isActive: true,
+            },
+          })
+          .catch(() => {});
+      } else if (acc.type === 'Supplier' && !supplierNames.has(lower)) {
+        supplierNames.add(lower);
+        await this.prisma.supplier
+          .create({
+            data: {
+              code: `${acc.code || 'SUP'}-${acc.id.slice(0, 6).toUpperCase()}`,
+              name,
+              email: acc.email ?? null,
+              phone: acc.phone ?? acc.mobile ?? null,
+              city: acc.city ?? null,
+              country: acc.originCountry ?? null,
+              taxNumber: acc.taxId ?? null,
+              isActive: true,
+            },
+          })
+          .catch(() => {});
+      } else if (acc.type === 'Salesperson' || acc.type === 'Commercial Person') {
+        const kind = acc.type === 'Salesperson' ? 'salesperson' : 'commercialPerson';
+        await this.prisma.setupMasterItem
+          .upsert({
+            where: { kind_name: { kind, name } },
+            update: { status: acc.status || 'Active' },
+            create: {
+              id: acc.id,
+              kind,
+              name,
+              description: acc.description ?? null,
+              status: acc.status || 'Active',
+              createdBy: acc.createdBy ?? null,
+            },
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
   async options(actorId: string) {
     const actor = await this.prisma.user.findUnique({
       where: { id: actorId },
       select: { companyId: true, userRoles: { select: { role: { select: { name: true } } } } },
     });
     if (!actor) throw new NotFoundException('Authenticated user not found.');
+
+    await this.syncMasterAccountsToInquiryTables();
+
     const [customers, products, suppliers, users] = await Promise.all([
       this.prisma.customer.findMany({ where: { isActive: true }, select: { id: true, code: true, name: true, email: true, phone: true, city: true, country: true, contactName: true }, orderBy: { name: 'asc' } }),
-      this.prisma.item.findMany({ where: { isActive: true }, select: { id: true, sku: true, name: true, description: true, uom: true }, orderBy: { name: 'asc' } }),
+      this.prisma.item.findMany({ where: { isActive: true }, select: { id: true, sku: true, name: true, description: true, uom: true, hsCode: true, grade: true, packing: true, origin: true, casNumber: true }, orderBy: { name: 'asc' } }),
       this.prisma.supplier.findMany({ where: { isActive: true }, select: { id: true, code: true, name: true, email: true, phone: true, city: true, country: true, contactName: true }, orderBy: { name: 'asc' } }),
       this.prisma.user.findMany({
         where: actor.companyId ? { companyId: actor.companyId, status: 'ACTIVE' } : { id: actorId, status: 'ACTIVE' },
@@ -174,11 +253,29 @@ export class InquiryService {
   async createCustomer(payload: { code?: string; name?: string; category?: string; email?: string; phone?: string; city?: string; country?: string }) {
     const name = payload.name?.trim();
     if (!name) throw new BadRequestException('Customer name is required.');
+    const existingByName = await this.prisma.customer.findFirst({
+      where: { name: { equals: name, mode: 'insensitive' } },
+    });
+    if (existingByName) {
+      return this.prisma.customer.update({
+        where: { id: existingByName.id },
+        data: {
+          name,
+          email: payload.email?.trim() || existingByName.email,
+          phone: payload.phone?.trim() || existingByName.phone,
+          city: payload.city?.trim() || existingByName.city,
+          country: payload.country?.trim() || existingByName.country,
+          isActive: true,
+        },
+      });
+    }
     const code = payload.code?.trim() || `CUS-${Date.now()}`;
     try {
       return await this.prisma.customer.create({ data: { code, name, email: payload.email?.trim() || null, phone: payload.phone?.trim() || null, city: payload.city?.trim() || null, country: payload.country?.trim() || null } });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A customer with this code already exists.');
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        return this.prisma.customer.create({ data: { code: `${code}-${Date.now()}`, name, email: payload.email?.trim() || null, phone: payload.phone?.trim() || null, city: payload.city?.trim() || null, country: payload.country?.trim() || null } });
+      }
       throw error;
     }
   }
@@ -203,11 +300,31 @@ export class InquiryService {
   async createSupplier(payload: { code?: string; name?: string; email?: string; phone?: string; city?: string; country?: string; paymentTerms?: string; taxNumber?: string }) {
     const name = payload.name?.trim();
     if (!name) throw new BadRequestException('Supplier name is required.');
+    const existingByName = await this.prisma.supplier.findFirst({
+      where: { name: { equals: name, mode: 'insensitive' } },
+    });
+    if (existingByName) {
+      return this.prisma.supplier.update({
+        where: { id: existingByName.id },
+        data: {
+          name,
+          email: payload.email?.trim() || existingByName.email,
+          phone: payload.phone?.trim() || existingByName.phone,
+          city: payload.city?.trim() || existingByName.city,
+          country: payload.country?.trim() || existingByName.country,
+          paymentTerms: payload.paymentTerms?.trim() || existingByName.paymentTerms,
+          taxNumber: payload.taxNumber?.trim() || existingByName.taxNumber,
+          isActive: true,
+        },
+      });
+    }
     const code = payload.code?.trim() || `SUP-${Date.now()}`;
     try {
       return await this.prisma.supplier.create({ data: { code, name, email: payload.email?.trim() || null, phone: payload.phone?.trim() || null, city: payload.city?.trim() || null, country: payload.country?.trim() || null, paymentTerms: payload.paymentTerms?.trim() || null, taxNumber: payload.taxNumber?.trim() || null } });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A supplier with this code already exists.');
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        return this.prisma.supplier.create({ data: { code: `${code}-${Date.now()}`, name, email: payload.email?.trim() || null, phone: payload.phone?.trim() || null, city: payload.city?.trim() || null, country: payload.country?.trim() || null, paymentTerms: payload.paymentTerms?.trim() || null, taxNumber: payload.taxNumber?.trim() || null } });
+      }
       throw error;
     }
   }
@@ -229,27 +346,68 @@ export class InquiryService {
     return { success: true };
   }
 
-  async createProduct(payload: { sku?: string; name?: string; description?: string; uom?: string }) {
+  private buildCasMeta(payload: { category?: string; type?: string; links?: any[] }, existingCas?: string | null): string | null {
+    if (payload.category === undefined && payload.type === undefined && payload.links === undefined) {
+      return existingCas ?? null;
+    }
+    let prev: Record<string, any> = {};
+    if (existingCas && existingCas.startsWith('{')) {
+      try {
+        prev = JSON.parse(existingCas);
+      } catch {
+        prev = {};
+      }
+    }
+    return JSON.stringify({
+      category: payload.category !== undefined ? payload.category : prev.category || '',
+      type: payload.type !== undefined ? payload.type : prev.type || 'ANY',
+      links: Array.isArray(payload.links) ? payload.links : Array.isArray(prev.links) ? prev.links : [],
+    });
+  }
+
+  async createProduct(payload: { sku?: string; name?: string; description?: string; uom?: string; hsCode?: string; grade?: string; packSize?: string; packing?: string; origin?: string; category?: string; type?: string; links?: any[] }) {
     const name = payload.name?.trim();
     if (!name) throw new BadRequestException('Product name is required.');
     const sku = payload.sku?.trim() || `SKU-${Date.now()}`;
-    try {
-      return await this.prisma.item.create({ data: { sku, name, description: payload.description?.trim() || null, uom: payload.uom?.trim() || 'EA' } });
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A product with this SKU already exists.');
-      throw error;
+    const casNumber = this.buildCasMeta(payload);
+    const data = {
+      name,
+      description: payload.description?.trim() || null,
+      uom: payload.uom?.trim() || 'KG',
+      hsCode: payload.hsCode?.trim() || null,
+      grade: payload.grade?.trim() || null,
+      packing: (payload.packSize ?? payload.packing)?.trim() || null,
+      origin: payload.origin?.trim() || null,
+      casNumber,
+      isActive: true,
+    };
+    const existingBySku = await this.prisma.item.findUnique({ where: { sku } });
+    if (existingBySku && !existingBySku.isActive) {
+      return this.prisma.item.update({ where: { id: existingBySku.id }, data });
     }
+    const finalSku = existingBySku ? `${sku}-${Date.now()}` : sku;
+    return this.prisma.item.create({ data: { sku: finalSku, ...data } });
   }
 
-  async updateProduct(id: string, payload: { name?: string; description?: string; uom?: string }) {
+  async updateProduct(id: string, payload: { name?: string; description?: string; uom?: string; hsCode?: string; grade?: string; packSize?: string; packing?: string; origin?: string; category?: string; type?: string; links?: any[] }) {
     const name = payload.name?.trim();
     if (payload.name !== undefined && !name) throw new BadRequestException('Product name is required.');
-    try {
-      return await this.prisma.item.update({ where: { id }, data: { ...(name ? { name } : {}), ...(payload.description !== undefined ? { description: payload.description.trim() || null } : {}), ...(payload.uom !== undefined ? { uom: payload.uom.trim() || 'EA' } : {}) } });
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') throw new NotFoundException('Product not found.');
-      throw error;
-    }
+    const existing = await this.prisma.item.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Product not found.');
+    const casNumber = this.buildCasMeta(payload, existing.casNumber);
+    return this.prisma.item.update({
+      where: { id },
+      data: {
+        ...(name ? { name } : {}),
+        ...(payload.description !== undefined ? { description: payload.description.trim() || null } : {}),
+        ...(payload.uom !== undefined ? { uom: payload.uom.trim() || 'KG' } : {}),
+        ...(payload.hsCode !== undefined ? { hsCode: payload.hsCode.trim() || null } : {}),
+        ...(payload.grade !== undefined ? { grade: payload.grade.trim() || null } : {}),
+        ...(payload.packSize !== undefined || payload.packing !== undefined ? { packing: (payload.packSize ?? payload.packing)?.trim() || null } : {}),
+        ...(payload.origin !== undefined ? { origin: payload.origin.trim() || null } : {}),
+        casNumber,
+      },
+    });
   }
 
   async deleteProduct(id: string) {
@@ -332,10 +490,14 @@ export class InquiryService {
   private async scopeWhere(actorId: string): Promise<Prisma.CustomerInquiryWhereInput> {
     const actor = await this.prisma.user.findUnique({
       where: { id: actorId },
-      select: { companyId: true, userRoles: { select: { role: { select: { name: true } } } } },
+      select: { baseRole: true, companyId: true, userRoles: { select: { role: { select: { name: true } } } } },
     });
     if (!actor) throw new NotFoundException('Authenticated user not found.');
-    const broadScope = actor.userRoles.some(({ role }) => ['ADMIN', 'MANAGER'].includes(role.name.toUpperCase()));
+    const isSuper =
+      actor.baseRole === 'Super Admin' ||
+      actor.userRoles.some(({ role }) => ['ADMIN', 'SUPER ADMIN'].includes(role.name.toUpperCase()));
+    if (isSuper) return {};
+    const broadScope = actor.userRoles.some(({ role }) => ['MANAGER', 'LOCAL ADMIN'].includes(role.name.toUpperCase()));
     if (broadScope && actor.companyId) return { createdBy: { companyId: actor.companyId } };
     return { createdById: actorId };
   }
@@ -353,15 +515,38 @@ export class InquiryService {
       });
       if (users.length !== new Set(userIds).size) throw new NotFoundException('One or more assigned users are not active in this company.');
     }
-    const masterReferences = [
-      { id: dto.salespersonMasterId, kind: 'salesperson' },
-      { id: dto.commercialPersonMasterId, kind: 'commercialPerson' },
-    ].filter((reference): reference is { id: string; kind: string } => typeof reference.id === 'string' && Boolean(reference.id.trim()));
+    const masterReferences: Array<{ field: 'salespersonMasterId' | 'commercialPersonMasterId'; id?: string | null; kind: string }> = [
+      { field: 'salespersonMasterId', id: dto.salespersonMasterId, kind: 'salesperson' },
+      { field: 'commercialPersonMasterId', id: dto.commercialPersonMasterId, kind: 'commercialPerson' },
+    ];
     for (const reference of masterReferences) {
-      const master = await this.prisma.setupMasterItem.findFirst({
-        where: { id: reference.id.trim(), kind: reference.kind },
+      if (typeof reference.id !== 'string' || !reference.id.trim()) continue;
+      const refId = reference.id.trim();
+      let master = await this.prisma.setupMasterItem.findFirst({
+        where: { id: refId, kind: reference.kind },
         select: { id: true },
       });
+      if (!master) {
+        const account = await this.prisma.masterAccount.findUnique({
+          where: { id: refId },
+        });
+        if (account) {
+          master = await this.prisma.setupMasterItem.upsert({
+            where: { kind_name: { kind: reference.kind, name: account.name } },
+            update: { status: account.status || 'Active' },
+            create: {
+              id: account.id,
+              kind: reference.kind,
+              name: account.name,
+              description: account.description ?? null,
+              status: account.status || 'Active',
+              createdBy: account.createdBy ?? null,
+            },
+            select: { id: true },
+          });
+          dto[reference.field] = master.id;
+        }
+      }
       if (!master) throw new NotFoundException(`The selected ${reference.kind === 'salesperson' ? 'salesperson' : 'commercial person'} master was not found.`);
     }
   }

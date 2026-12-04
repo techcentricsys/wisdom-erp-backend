@@ -33,6 +33,14 @@ const DEFAULT_DESIGNATIONS = [
   'Administrator',
 ];
 
+const DEFAULT_UNITS = [
+  { name: 'KG', description: 'Kilogram' },
+  { name: 'MT', description: 'Metric Ton' },
+  { name: 'LTR', description: 'Litre' },
+  { name: 'PCS', description: 'Pieces' },
+  { name: 'GRAM', description: 'Gram' },
+];
+
 const SUPER_ONLY_KINDS = new Set<SetupKind>(['department', 'designation']);
 
 const clean = (val?: string) => {
@@ -49,19 +57,34 @@ export class SetupMastersService implements OnModuleInit {
   ) {}
 
   async onModuleInit() {
-    for (const name of DEFAULT_DEPARTMENTS) {
-      await this.prisma.setupMasterItem.upsert({
-        where: { kind_name: { kind: 'department', name } },
-        update: {},
-        create: { kind: 'department', name, status: 'Active' },
-      });
-    }
+    await this.prisma.setupMasterItem.createMany({
+      data: [
+        ...DEFAULT_DEPARTMENTS.map((name) => ({
+          kind: 'department',
+          name,
+          status: 'Active',
+        })),
+        ...DEFAULT_DESIGNATIONS.map((name) => ({
+          kind: 'designation',
+          name,
+          status: 'Active',
+        })),
+      ],
+      skipDuplicates: true,
+    });
 
-    for (const name of DEFAULT_DESIGNATIONS) {
-      await this.prisma.setupMasterItem.upsert({
-        where: { kind_name: { kind: 'designation', name } },
-        update: {},
-        create: { kind: 'designation', name, status: 'Active' },
+    const unitCount = await this.prisma.setupMasterItem.count({
+      where: { kind: 'productUnit' },
+    });
+    if (unitCount === 0) {
+      await this.prisma.setupMasterItem.createMany({
+        data: DEFAULT_UNITS.map((u) => ({
+          kind: 'productUnit',
+          name: u.name,
+          description: u.description,
+          status: 'Active',
+        })),
+        skipDuplicates: true,
       });
     }
   }

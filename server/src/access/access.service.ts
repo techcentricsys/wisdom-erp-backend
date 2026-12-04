@@ -26,13 +26,87 @@ export class AccessService implements OnModuleInit {
         create: { id, name: base, description: `${base} (system role)`, baseRole: base, isSystem: true },
       });
       const have = await this.prisma.roleScreenPermission.count({ where: { roleId: role.id } });
-      if (have === 0) await this.writeMatrix(role.id, seedPermissions(base));
+      if (have === 0) {
+        await this.writeMatrix(role.id, seedPermissions(base));
+      } else if (have < ALL_SCREENS.length) {
+        const existing = await this.prisma.roleScreenPermission.findMany({
+          where: { roleId: role.id },
+          select: { screenLabel: true },
+        });
+        const existingLabels = new Set(existing.map((r) => r.screenLabel));
+        const defaults = seedPermissions(base);
+        const missing = ALL_SCREENS.filter((s) => !existingLabels.has(s.label)).map((s) => ({
+          roleId: role.id,
+          screenLabel: s.label,
+          canAccess: defaults[s.label].access,
+          canView: defaults[s.label].view,
+          canCreate: defaults[s.label].create,
+          canEdit: defaults[s.label].edit,
+          canDelete: defaults[s.label].delete,
+        }));
+        if (missing.length) {
+          await this.prisma.roleScreenPermission.createMany({ data: missing });
+        }
+      }
     }
-    const email = process.env.SEED_ADMIN_EMAIL?.toLowerCase();
-    const password = process.env.SEED_ADMIN_PASSWORD;
-    if (email && password && !(await this.prisma.user.findUnique({ where: { email } }))) {
-      await this.createUserRow({ name: 'Administrator', email, password, role: 'Super Admin' });
-      console.log(`[access] Seeded Super Admin ${email}`);
+
+    const adminRoles = await this.prisma.role.findMany({
+      where: { name: { in: ['ADMIN', 'Super Admin'] } },
+      select: { id: true, baseRole: true },
+    });
+    for (const r of adminRoles) {
+      if (r.baseRole !== 'Super Admin') {
+        await this.prisma.role.update({
+          where: { id: r.id },
+          data: { baseRole: 'Super Admin' },
+        });
+      }
+    }
+    const adminRoleIds = adminRoles.map((r) => r.id);
+    if (adminRoleIds.length) {
+      await this.prisma.user.updateMany({
+        where: {
+          OR: [
+            { baseRole: 'Super Admin' },
+            { userRoles: { some: { roleId: { in: adminRoleIds } } } },
+          ],
+        },
+        data: { baseRole: 'Super Admin', canCreateMaster: true },
+      });
+    }
+
+    const seedAdmins: Array<{ email: string; password: string; name: string }> = [
+      ...(process.env.SEED_ADMIN_EMAIL && process.env.SEED_ADMIN_PASSWORD
+        ? [{ email: process.env.SEED_ADMIN_EMAIL.toLowerCase(), password: process.env.SEED_ADMIN_PASSWORD, name: 'Administrator' }]
+        : []),
+      { email: 'admin@erp.com', password: 'admin123', name: 'Administrator' },
+      { email: 'admin@wisdomerp.com', password: 'Wisdom@Admin2026', name: 'Administrator' },
+    ];
+
+    for (const admin of seedAdmins) {
+      const existing = await this.prisma.user.findUnique({ where: { email: admin.email } });
+      if (!existing) {
+        await this.createUserRow({
+          name: admin.name,
+          email: admin.email,
+          password: admin.password,
+          role: 'Super Admin',
+          department: 'Management',
+          designation: 'Administrator',
+          canCreateMaster: true,
+        });
+        console.log(`[access] Seeded Super Admin ${admin.email}`);
+      } else if (!existing.department || !existing.canCreateMaster || existing.baseRole !== 'Super Admin') {
+        await this.prisma.user.update({
+          where: { id: existing.id },
+          data: {
+            baseRole: 'Super Admin',
+            canCreateMaster: true,
+            department: existing.department || 'Management',
+            designation: existing.designation || 'Administrator',
+          },
+        });
+      }
     }
   }
 

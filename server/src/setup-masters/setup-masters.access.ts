@@ -25,6 +25,9 @@ export const KIND_TO_SCREEN: Record<SetupKind, string> = {
   paymentTerm: 'Payment Term',
   currency: 'Currency',
   checklist: 'Checklist',
+  productCategory: 'Product Category',
+  productType: 'Product Type',
+  productUnit: 'Unit of Measure',
 };
 
 @Injectable()

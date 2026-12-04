@@ -4,10 +4,12 @@ import {
   UnauthorizedException,
   ConflictException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../database/prisma.service.js';
+import { SYSTEM_ROLE_IDS } from '../access/access-model.js';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 
@@ -18,7 +20,6 @@ export class AuthService {
     private prisma: PrismaService,
   ) {}
 
-  // LOGIN API
   async login(user: any) {
     if (
       !user?.email ||
@@ -55,8 +56,22 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials.');
     }
 
-    const roles = existing.userRoles.map(
-      ({ role }) => role.name,
+    if (existing.status !== 'ACTIVE') {
+      throw new ForbiddenException('Account is inactive. Contact your administrator.');
+    }
+
+    await this.prisma.user.update({
+      where: { id: existing.id },
+      data: { failedLogins: 0, lockedUntil: null, lastLoginAt: new Date() },
+    });
+
+    const roles = Array.from(
+      new Set(
+        [
+          ...existing.userRoles.map(({ role }) => role.name),
+          existing.baseRole,
+        ].filter(Boolean),
+      ),
     );
 
     const accessToken = this.jwt.sign({
@@ -74,15 +89,21 @@ export class AuthService {
         lastName: existing.lastName,
         status: existing.status,
         companyId: existing.companyId,
-        roles: existing.userRoles.map(({ role }) => ({
-          id: role.id,
-          name: role.name,
-        })),
+        baseRole: existing.baseRole,
+        department: existing.department,
+        designation: existing.designation,
+        managerId: existing.managerId,
+        canCreateMaster: existing.canCreateMaster,
+        roles: existing.userRoles.length
+          ? existing.userRoles.map(({ role }) => ({
+              id: role.id,
+              name: role.name,
+            }))
+          : [{ id: SYSTEM_ROLE_IDS[existing.baseRole as keyof typeof SYSTEM_ROLE_IDS] ?? 'role-local-user', name: existing.baseRole }],
       },
     };
   }
 
-  // SIGNUP API
   async signup(data: any) {
     if (
       !data?.company?.name ||
@@ -123,55 +144,78 @@ export class AuthService {
       );
     }
 
+    const existingUser = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true },
+    });
+    if (existingUser) {
+      throw new ConflictException('Email or company code already exists.');
+    }
+
     try {
       const passwordHash = await bcrypt.hash(
         data.admin.password,
         12,
       );
 
-      // Create company, role, and user in one transaction
+      const superAdminRoleId = SYSTEM_ROLE_IDS['Super Admin'];
+      const adminRole = await this.prisma.role.upsert({
+        where: {
+          id: superAdminRoleId,
+        },
+        update: {
+          baseRole: 'Super Admin',
+          isSystem: true,
+        },
+        create: {
+          id: superAdminRoleId,
+          name: 'Super Admin',
+          description: 'Super Admin (system role)',
+          baseRole: 'Super Admin',
+          isSystem: true,
+        },
+      });
+
       const result = await this.prisma.$transaction(
         async (tx) => {
-          // 1. Create company
-          const company = await tx.company.create({
-            data: {
-              name: companyName,
-              code: companyCode,
-              email: data.company.email?.trim().toLowerCase(),
-              phone: data.company.phone?.trim(),
-              address: data.company.address?.trim(),
-            },
-          });
-
-          // 2. Find or create ADMIN role
-          const adminRole = await tx.role.upsert({
+          let company = await tx.company.findFirst({
             where: {
-              name: 'ADMIN',
-            },
-            update: {},
-            create: {
-              name: 'ADMIN',
-              description: 'Company Administrator',
+              OR: [
+                { code: { equals: companyCode, mode: 'insensitive' } },
+                { name: { equals: companyName, mode: 'insensitive' } },
+              ],
             },
           });
 
-          // 3. Split full name
+          if (!company) {
+            company = await tx.company.create({
+              data: {
+                name: companyName,
+                code: companyCode,
+                email: data.company.email?.trim().toLowerCase(),
+                phone: data.company.phone?.trim(),
+                address: data.company.address?.trim(),
+              },
+            });
+          }
+
           const nameParts = fullName.split(/\s+/);
 
-          // 4. Create user and link company and role
           const user = await tx.user.create({
             data: {
               email,
               passwordHash,
               firstName: nameParts[0],
               lastName: nameParts.slice(1).join(' '),
-
+              baseRole: 'Super Admin',
+              canCreateMaster: true,
+              department: 'Management',
+              designation: 'Administrator',
               company: {
                 connect: {
                   id: company.id,
                 },
               },
-
               userRoles: {
                 create: {
                   role: {
@@ -196,21 +240,22 @@ export class AuthService {
             company,
           };
         },
+        { maxWait: 15_000, timeout: 20_000 },
       );
 
-      // 5. Get assigned roles
-      const roles = result.user.userRoles.map(
-        ({ role }) => role.name,
+      const roles = Array.from(
+        new Set([
+          ...result.user.userRoles.map(({ role }) => role.name),
+          result.user.baseRole,
+        ]),
       );
 
-      // 6. Generate JWT
       const accessToken = this.jwt.sign({
         sub: result.user.id,
         email: result.user.email,
         roles,
       });
 
-      // 7. Return safe response
       return {
         access_token: accessToken,
         user: {
@@ -220,6 +265,10 @@ export class AuthService {
           lastName: result.user.lastName,
           status: result.user.status,
           companyId: result.company.id,
+          baseRole: result.user.baseRole,
+          department: result.user.department,
+          designation: result.user.designation,
+          canCreateMaster: result.user.canCreateMaster,
           roles: result.user.userRoles.map(({ role }) => ({
             id: role.id,
             name: role.name,
@@ -227,7 +276,6 @@ export class AuthService {
         },
       };
     } catch (error) {
-      // Handle duplicate email or company code
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'

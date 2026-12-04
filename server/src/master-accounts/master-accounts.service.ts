@@ -90,15 +90,113 @@ export class MasterAccountsService {
     }));
   }
 
+  private async syncAccountToDownstream(account: any, previousName?: string) {
+    const name = account.name?.trim();
+    if (!name) return;
+    const isActive = (account.status ?? 'Active') === 'Active';
+
+    if (account.type === 'Customer') {
+      const existing = await this.prisma.customer.findFirst({
+        where: {
+          OR: [
+            { code: account.code },
+            { name: { equals: previousName || name, mode: 'insensitive' } },
+            { name: { equals: name, mode: 'insensitive' } },
+          ],
+        },
+      });
+      if (existing) {
+        await this.prisma.customer.update({
+          where: { id: existing.id },
+          data: {
+            name,
+            email: account.email ?? existing.email,
+            phone: account.phone ?? account.mobile ?? existing.phone,
+            city: account.city ?? existing.city,
+            country: account.originCountry ?? existing.country,
+            taxNumber: account.taxId ?? existing.taxNumber,
+            isActive,
+          },
+        });
+      } else {
+        await this.prisma.customer.create({
+          data: {
+            code: account.code || `CUS-${Date.now()}`,
+            name,
+            email: account.email ?? null,
+            phone: account.phone ?? account.mobile ?? null,
+            city: account.city ?? null,
+            country: account.originCountry ?? null,
+            taxNumber: account.taxId ?? null,
+            isActive,
+          },
+        }).catch(() => {});
+      }
+    } else if (account.type === 'Supplier') {
+      const existing = await this.prisma.supplier.findFirst({
+        where: {
+          OR: [
+            { code: account.code },
+            { name: { equals: previousName || name, mode: 'insensitive' } },
+            { name: { equals: name, mode: 'insensitive' } },
+          ],
+        },
+      });
+      if (existing) {
+        await this.prisma.supplier.update({
+          where: { id: existing.id },
+          data: {
+            name,
+            email: account.email ?? existing.email,
+            phone: account.phone ?? account.mobile ?? existing.phone,
+            city: account.city ?? existing.city,
+            country: account.originCountry ?? existing.country,
+            taxNumber: account.taxId ?? existing.taxNumber,
+            isActive,
+          },
+        });
+      } else {
+        await this.prisma.supplier.create({
+          data: {
+            code: account.code || `SUP-${Date.now()}`,
+            name,
+            email: account.email ?? null,
+            phone: account.phone ?? account.mobile ?? null,
+            city: account.city ?? null,
+            country: account.originCountry ?? null,
+            taxNumber: account.taxId ?? null,
+            isActive,
+          },
+        }).catch(() => {});
+      }
+    } else if (account.type === 'Salesperson' || account.type === 'Commercial Person') {
+      const kind = account.type === 'Salesperson' ? 'salesperson' : 'commercialPerson';
+      await this.prisma.setupMasterItem.upsert({
+        where: { kind_name: { kind, name: previousName || name } },
+        update: {
+          name,
+          description: account.description ?? null,
+          status: account.status ?? 'Active',
+        },
+        create: {
+          id: account.id,
+          kind,
+          name,
+          description: account.description ?? null,
+          status: account.status ?? 'Active',
+          createdBy: account.createdBy ?? null,
+        },
+      }).catch(() => {});
+    }
+  }
+
   async list(user: any, query: QueryMasterAccountDto) {
     const screen = query.type ?? 'Account List';
     await this.access.assertScreenPermission(user, screen, 'view');
 
-    const scopeIds = await this.access.resolveScopeUserIds(user);
     const q = query.search?.trim();
 
     const where: Prisma.MasterAccountWhereInput = {
-      ...(scopeIds ? { createdBy: { in: scopeIds } } : {}),
       ...(query.type ? { type: query.type } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.category ? { category: query.category } : {}),
@@ -128,7 +226,6 @@ export class MasterAccountsService {
   async getAccountList(user: any, query: QueryMasterAccountDto) {
     await this.access.assertScreenPermission(user, 'Account List', 'view');
 
-    const scopeIds = await this.access.resolveScopeUserIds(user);
     const allowedTypes =
       query.type && ['Supplier', 'Customer'].includes(query.type)
         ? [query.type]
@@ -137,7 +234,6 @@ export class MasterAccountsService {
     const q = query.search?.trim();
 
     const baseWhere: Prisma.MasterAccountWhereInput = {
-      ...(scopeIds ? { createdBy: { in: scopeIds } } : {}),
       type: { in: ['Supplier', 'Customer'] },
     };
 
@@ -192,7 +288,6 @@ export class MasterAccountsService {
     if (!account) throw new NotFoundException('Account not found.');
 
     await this.access.assertScreenPermission(user, account.type, 'view');
-    await this.access.assertRecordOwnership(user, account.createdBy);
 
     return account;
   }
@@ -205,7 +300,7 @@ export class MasterAccountsService {
     const code = await this.generateCode(dto.type, dto.code);
     const bankRows = this.mapBankDetails(dto.bankDetails);
 
-    return this.prisma.masterAccount.create({
+    const created = await this.prisma.masterAccount.create({
       data: {
         code,
         name,
@@ -235,6 +330,9 @@ export class MasterAccountsService {
       },
       include: { bankDetails: true },
     });
+
+    await this.syncAccountToDownstream(created);
+    return created;
   }
 
   async update(user: any, id: string, dto: UpdateMasterAccountDto) {
@@ -242,7 +340,6 @@ export class MasterAccountsService {
     if (!existing) throw new NotFoundException('Account not found.');
 
     await this.access.assertScreenPermission(user, existing.type, 'edit');
-    await this.access.assertRecordOwnership(user, existing.createdBy);
 
     let nextName = existing.name;
     if (dto.name !== undefined) {
@@ -252,7 +349,7 @@ export class MasterAccountsService {
       }
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       if (dto.bankDetails !== undefined) {
         await tx.bankDetail.deleteMany({ where: { accountId: id } });
         const bankRows = this.mapBankDetails(dto.bankDetails);
@@ -293,6 +390,9 @@ export class MasterAccountsService {
         include: { bankDetails: true },
       });
     });
+
+    await this.syncAccountToDownstream(updated, existing.name);
+    return updated;
   }
 
   async remove(user: any, id: string) {
@@ -300,7 +400,6 @@ export class MasterAccountsService {
     if (!existing) throw new NotFoundException('Account not found.');
 
     await this.access.assertScreenPermission(user, existing.type, 'delete');
-    await this.access.assertRecordOwnership(user, existing.createdBy);
 
     await this.prisma.masterAccount.delete({ where: { id } });
     return { ok: true, id };
@@ -309,11 +408,9 @@ export class MasterAccountsService {
   async listCustomerAssignments(user: any) {
     await this.access.assertScreenPermission(user, 'Customer Assignment', 'view');
 
-    const scopeIds = await this.access.resolveScopeUserIds(user);
     return this.prisma.masterAccount.findMany({
       where: {
         type: 'Customer',
-        ...(scopeIds ? { createdBy: { in: scopeIds } } : {}),
       },
       select: {
         id: true,
@@ -335,8 +432,6 @@ export class MasterAccountsService {
     if (existing.type !== 'Customer') {
       throw new BadRequestException('Assignments can only be set on Customer accounts.');
     }
-
-    await this.access.assertRecordOwnership(user, existing.createdBy);
 
     return this.prisma.masterAccount.update({
       where: { id },

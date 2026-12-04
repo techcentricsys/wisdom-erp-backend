@@ -4,6 +4,7 @@ import { CategoryController } from './categories/category.controller.js';
 import { CategoryService } from './categories/category.service.js';
 import { ManufacturerController } from './manufacturers/manufacturer.controller.js';
 import { ManufacturerService } from './manufacturers/manufacturer.service.js';
+import { ProductCatalogSeedService } from './product-catalog.seed.js';
 import { ProductTypeController } from './product-types/product-type.controller.js';
 import { ProductTypeService } from './product-types/product-type.service.js';
 import { ProductController } from './products/product.controller.js';
@@ -30,6 +31,7 @@ import { UomService } from './units-of-measure/uom.service.js';
     ProductService,
     SupplierService,
     ManufacturerService,
+    ProductCatalogSeedService,
   ],
 })
 export class ProductCatalogModule {}
