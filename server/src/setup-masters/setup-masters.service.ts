@@ -1,11 +1,14 @@
 import {
   BadRequestException,
+  BadGatewayException,
   ConflictException,
   Injectable,
   NotFoundException,
   OnModuleInit,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service.js';
+import nodemailer from 'nodemailer';
 import {
   CreateSetupMasterDto,
   QuerySetupMasterDto,
@@ -64,6 +67,42 @@ export class SetupMastersService implements OnModuleInit {
         create: { kind: 'designation', name, status: 'Active' },
       });
     }
+
+    const manufacturers = await this.prisma.setupMasterItem.findMany({
+      where: { kind: 'manufacturer' },
+      select: { id: true, name: true, description: true, status: true },
+    });
+    for (const manufacturer of manufacturers) {
+      await this.syncManufacturerCatalog(this.prisma, manufacturer);
+    }
+  }
+
+  private async syncManufacturerCatalog(
+    db: Prisma.TransactionClient | PrismaService,
+    item: { id: string; name: string; description: string | null; status: string },
+    previousName?: string,
+  ) {
+    const code = `SETUP-${item.id}`;
+    const byCode = await db.manufacturer.findUnique({ where: { code }, select: { id: true } });
+    const byName = byCode
+      ? null
+      : await db.manufacturer.findFirst({
+          where: { name: { equals: previousName ?? item.name, mode: 'insensitive' } },
+          select: { id: true },
+        });
+    const data = {
+      name: item.name,
+      description: item.description,
+      isActive: item.status === 'Active',
+    };
+    const existing = byCode ?? byName;
+
+    if (existing) {
+      await db.manufacturer.update({ where: { id: existing.id }, data });
+      return;
+    }
+
+    await db.manufacturer.create({ data: { code, ...data } });
   }
 
   private formatItem(row: any, usageCount = 0) {
@@ -301,18 +340,24 @@ export class SetupMastersService implements OnModuleInit {
     const name = dto.name.trim();
     await this.ensureUniqueName(dto.kind, name);
 
-    const created = await this.prisma.setupMasterItem.create({
-      data: {
-        kind: dto.kind,
-        name,
-        description: clean(dto.description) ?? null,
-        status: dto.status ?? 'Active',
-        swift: clean(dto.swift)?.toUpperCase() ?? null,
-        portUse: dto.kind === 'port' ? (dto.use ?? 'Both') : null,
-        currencyCode:
-          dto.kind === 'currency' ? clean(dto.code)?.toUpperCase() ?? null : null,
-        createdBy: user.id,
-      },
+    const created = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.setupMasterItem.create({
+        data: {
+          kind: dto.kind,
+          name,
+          description: clean(dto.description) ?? null,
+          status: dto.status ?? 'Active',
+          swift: clean(dto.swift)?.toUpperCase() ?? null,
+          portUse: dto.kind === 'port' ? (dto.use ?? 'Both') : null,
+          currencyCode:
+            dto.kind === 'currency' ? clean(dto.code)?.toUpperCase() ?? null : null,
+          createdBy: user.id,
+        },
+      });
+      if (dto.kind === 'manufacturer') {
+        await this.syncManufacturerCatalog(tx, row);
+      }
+      return row;
     });
 
     return this.formatItem(created, 0);
@@ -347,17 +392,23 @@ export class SetupMastersService implements OnModuleInit {
       }
     }
 
-    const updated = await this.prisma.setupMasterItem.update({
-      where: { id },
-      data: {
-        name: nextName,
-        description: clean(dto.description),
-        status: dto.status,
-        swift: clean(dto.swift)?.toUpperCase(),
-        portUse: kind === 'port' ? dto.use : undefined,
-        currencyCode:
-          kind === 'currency' ? clean(dto.code)?.toUpperCase() : undefined,
-      },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.setupMasterItem.update({
+        where: { id },
+        data: {
+          name: nextName,
+          description: clean(dto.description),
+          status: dto.status,
+          swift: clean(dto.swift)?.toUpperCase(),
+          portUse: kind === 'port' ? dto.use : undefined,
+          currencyCode:
+            kind === 'currency' ? clean(dto.code)?.toUpperCase() : undefined,
+        },
+      });
+      if (kind === 'manufacturer') {
+        await this.syncManufacturerCatalog(tx, row, existing.name);
+      }
+      return row;
     });
 
     const used = await this.usageCount(kind, updated.name);
@@ -444,9 +495,36 @@ export class SetupMastersService implements OnModuleInit {
 
   async testMailSetup(user: any, dto: SaveMailSetupDto) {
     await this.access.assertMasterPermission(user, 'Mail Setup', 'edit');
+    const secure = (dto.security ?? 'TLS').toUpperCase() === 'SSL';
+    const transport = nodemailer.createTransport({
+      host: dto.host.trim(),
+      port: Number(dto.port),
+      secure,
+      requireTLS: !secure && (dto.security ?? 'TLS').toUpperCase() === 'TLS',
+      ...((dto.username ?? '').trim()
+        ? { auth: { user: dto.username!.trim(), pass: dto.password ?? '' } }
+        : {}),
+    });
+    try {
+      await transport.sendMail({
+        from: {
+          name: dto.senderName.trim(),
+          address: dto.senderEmail.trim().toLowerCase(),
+        },
+        to: dto.senderEmail.trim().toLowerCase(),
+        subject: 'ERP mail setup verification',
+        text: 'Your ERP mail settings are working correctly.',
+      });
+    } catch {
+      throw new BadGatewayException(
+        'Test email could not be sent. Verify the SMTP settings and connectivity.',
+      );
+    } finally {
+      transport.close();
+    }
     return {
       ok: true,
-      message: `Test mail verified for ${dto.senderEmail.trim()} via ${dto.host.trim()}:${dto.port}.`,
+      message: `Test email sent to ${dto.senderEmail.trim()}.`,
     };
   }
 }

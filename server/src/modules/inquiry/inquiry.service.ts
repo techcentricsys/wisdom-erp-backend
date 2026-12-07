@@ -1,16 +1,23 @@
 import {
   BadRequestException,
+  BadGatewayException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { CustomerInquiryStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service.js';
+import { MasterAccountsAccess } from '../../master-accounts/master-accounts.access.js';
+import { isEmail } from 'class-validator';
+import nodemailer from 'nodemailer';
 import {
   CreateInquiryDto,
   InquiryItemDto,
   UpdateInquiryDto,
   UpdateSupplierRateSheetDto,
+  ProductLinksDto,
+  SendInquiryEmailDto,
 } from './dto/inquiry.dto.js';
 
 const inquiryInclude = {
@@ -29,10 +36,14 @@ const inquiryInclude = {
 
 @Injectable()
 export class InquiryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly access: MasterAccountsAccess,
+  ) {}
 
-  async list(actorId: string, filters: { status?: string; search?: string }) {
-    const where: Prisma.CustomerInquiryWhereInput = await this.scopeWhere(actorId);
+  async list(user: any, filters: { status?: string; search?: string }) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'view');
+    const where: Prisma.CustomerInquiryWhereInput = await this.scopeWhere(user);
     if (filters.status && filters.status.toUpperCase() !== 'ALL') {
       const status = filters.status.toUpperCase();
       if (!Object.values(CustomerInquiryStatus).includes(status as CustomerInquiryStatus)) {
@@ -51,8 +62,9 @@ export class InquiryService {
     return this.prisma.customerInquiry.findMany({ where, include: inquiryInclude, orderBy: [{ inquiryDate: 'desc' }, { inquiryNo: 'desc' }] });
   }
 
-  async findOne(actorId: string, inquiryNo: string) {
-    const where = await this.scopeWhere(actorId);
+  async findOne(user: any, inquiryNo: string) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'view');
+    const where = await this.scopeWhere(user);
     const inquiry = await this.prisma.customerInquiry.findFirst({
       where: { AND: [where, { inquiryNo }] },
       include: inquiryInclude,
@@ -61,8 +73,9 @@ export class InquiryService {
     return inquiry;
   }
 
-  async create(actorId: string, dto: CreateInquiryDto) {
-    const actor = await this.prisma.user.findUnique({ where: { id: actorId }, select: { id: true, companyId: true } });
+  async create(user: any, dto: CreateInquiryDto) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'create');
+    const actor = await this.prisma.user.findUnique({ where: { id: user.id }, select: { id: true, companyId: true } });
     if (!actor) throw new NotFoundException('Authenticated user not found.');
     await this.validateHeaderReferences(dto, actor.companyId);
     await this.validateItems(dto.items);
@@ -87,7 +100,7 @@ export class InquiryService {
           portLoading: dto.portLoading?.trim() || null,
           portDestination: dto.portDestination?.trim() || null,
           remarks: dto.remarks?.trim() || null,
-          createdById: actorId,
+          createdById: user.id,
           items: { create: this.itemData(dto.items) },
         },
         include: inquiryInclude,
@@ -95,12 +108,13 @@ export class InquiryService {
     });
   }
 
-  async update(actorId: string, inquiryNo: string, dto: UpdateInquiryDto) {
-    const existing = await this.findOne(actorId, inquiryNo);
+  async update(user: any, inquiryNo: string, dto: UpdateInquiryDto) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'edit');
+    const existing = await this.findOne(user, inquiryNo);
     if (existing.status === CustomerInquiryStatus.CANCELLED) {
       throw new ConflictException('A cancelled inquiry cannot be edited.');
     }
-    const actor = await this.prisma.user.findUnique({ where: { id: actorId }, select: { companyId: true } });
+    const actor = await this.prisma.user.findUnique({ where: { id: user.id }, select: { companyId: true } });
     if (dto.customerId || dto.salespersonId !== undefined || dto.commercialPersonId !== undefined || dto.salespersonMasterId !== undefined || dto.commercialPersonMasterId !== undefined) {
       await this.validateHeaderReferences(dto, actor?.companyId ?? null);
     }
@@ -131,10 +145,11 @@ export class InquiryService {
     }
   }
 
-  async cancel(actorId: string, inquiryNo: string, cancelReason: string) {
+  async cancel(user: any, inquiryNo: string, cancelReason: string) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'edit');
     const reason = typeof cancelReason === 'string' ? cancelReason.trim() : '';
     if (!reason) throw new BadRequestException('A cancellation reason is required.');
-    const inquiry = await this.findOne(actorId, inquiryNo);
+    const inquiry = await this.findOne(user, inquiryNo);
     if (inquiry.status === CustomerInquiryStatus.CANCELLED) throw new ConflictException('Inquiry is already cancelled.');
     return this.prisma.customerInquiry.update({
       where: { inquiryNo },
@@ -143,13 +158,16 @@ export class InquiryService {
     });
   }
 
-  async delete(actorId: string, inquiryNo: string) {
-    await this.findOne(actorId, inquiryNo);
+  async delete(user: any, inquiryNo: string) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'delete');
+    await this.findOne(user, inquiryNo);
     await this.prisma.customerInquiry.delete({ where: { inquiryNo } });
     return { success: true };
   }
 
-  async options(actorId: string) {
+  async options(user: any) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'view');
+    const actorId = user.id;
     const actor = await this.prisma.user.findUnique({
       where: { id: actorId },
       select: { companyId: true, userRoles: { select: { role: { select: { name: true } } } } },
@@ -157,7 +175,15 @@ export class InquiryService {
     if (!actor) throw new NotFoundException('Authenticated user not found.');
     const [customers, products, suppliers, users] = await Promise.all([
       this.prisma.customer.findMany({ where: { isActive: true }, select: { id: true, code: true, name: true, email: true, phone: true, city: true, country: true, contactName: true }, orderBy: { name: 'asc' } }),
-      this.prisma.item.findMany({ where: { isActive: true }, select: { id: true, sku: true, name: true, description: true, uom: true }, orderBy: { name: 'asc' } }),
+      this.prisma.item.findMany({
+        where: { isActive: true },
+        select: {
+          id: true, sku: true, name: true, description: true, uom: true,
+          suppliers: { select: { supplierId: true, supplier: { select: { id: true, name: true } } } },
+          manufacturers: { select: { manufacturerId: true, manufacturer: { select: { id: true, name: true } } } },
+        },
+        orderBy: { name: 'asc' },
+      }),
       this.prisma.supplier.findMany({ where: { isActive: true }, select: { id: true, code: true, name: true, email: true, phone: true, city: true, country: true, contactName: true }, orderBy: { name: 'asc' } }),
       this.prisma.user.findMany({
         where: actor.companyId ? { companyId: actor.companyId, status: 'ACTIVE' } : { id: actorId, status: 'ACTIVE' },
@@ -165,13 +191,19 @@ export class InquiryService {
         orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
       }),
     ]);
-    return { customers, products, suppliers, users };
+    const manufacturers = await this.prisma.manufacturer.findMany({
+      where: { isActive: true },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    });
+    return { customers, products, suppliers, manufacturers, users };
   }
 
   // Master screens currently create Customer and Product records locally in
   // the frontend. These small endpoints let those screens persist the fields
   // required by Inquiry's foreign keys until dedicated master modules exist.
-  async createCustomer(payload: { code?: string; name?: string; category?: string; email?: string; phone?: string; city?: string; country?: string }) {
+  async createCustomer(user: any, payload: { code?: string; name?: string; category?: string; email?: string; phone?: string; city?: string; country?: string }) {
+    await this.access.assertScreenPermission(user, 'Customer', 'create');
     const name = payload.name?.trim();
     if (!name) throw new BadRequestException('Customer name is required.');
     const code = payload.code?.trim() || `CUS-${Date.now()}`;
@@ -183,7 +215,8 @@ export class InquiryService {
     }
   }
 
-  async updateCustomer(id: string, payload: { name?: string; email?: string; phone?: string; city?: string; country?: string }) {
+  async updateCustomer(user: any, id: string, payload: { name?: string; email?: string; phone?: string; city?: string; country?: string }) {
+    await this.access.assertScreenPermission(user, 'Customer', 'edit');
     const name = payload.name?.trim();
     if (payload.name !== undefined && !name) throw new BadRequestException('Customer name is required.');
     try {
@@ -194,13 +227,15 @@ export class InquiryService {
     }
   }
 
-  async deleteCustomer(id: string) {
+  async deleteCustomer(user: any, id: string) {
+    await this.access.assertScreenPermission(user, 'Customer', 'delete');
     const result = await this.prisma.customer.updateMany({ where: { id }, data: { isActive: false } });
     if (!result.count) throw new NotFoundException('Customer not found.');
     return { success: true };
   }
 
-  async createSupplier(payload: { code?: string; name?: string; email?: string; phone?: string; city?: string; country?: string; paymentTerms?: string; taxNumber?: string }) {
+  async createSupplier(user: any, payload: { code?: string; name?: string; email?: string; phone?: string; city?: string; country?: string; paymentTerms?: string; taxNumber?: string }) {
+    await this.access.assertScreenPermission(user, 'Supplier', 'create');
     const name = payload.name?.trim();
     if (!name) throw new BadRequestException('Supplier name is required.');
     const code = payload.code?.trim() || `SUP-${Date.now()}`;
@@ -212,7 +247,8 @@ export class InquiryService {
     }
   }
 
-  async updateSupplier(id: string, payload: { name?: string; email?: string; phone?: string; city?: string; country?: string; paymentTerms?: string; taxNumber?: string }) {
+  async updateSupplier(user: any, id: string, payload: { name?: string; email?: string; phone?: string; city?: string; country?: string; paymentTerms?: string; taxNumber?: string }) {
+    await this.access.assertScreenPermission(user, 'Supplier', 'edit');
     const name = payload.name?.trim();
     if (payload.name !== undefined && !name) throw new BadRequestException('Supplier name is required.');
     try {
@@ -223,25 +259,47 @@ export class InquiryService {
     }
   }
 
-  async deleteSupplier(id: string) {
+  async deleteSupplier(user: any, id: string) {
+    await this.access.assertScreenPermission(user, 'Supplier', 'delete');
     const result = await this.prisma.supplier.updateMany({ where: { id }, data: { isActive: false } });
     if (!result.count) throw new NotFoundException('Supplier not found.');
     return { success: true };
   }
 
-  async createProduct(payload: { sku?: string; name?: string; description?: string; uom?: string }) {
+  async createProduct(user: any, payload: { sku?: string; name?: string; description?: string; uom?: string; supplierIds?: string[]; manufacturerIds?: string[] }) {
+    await this.access.assertScreenPermission(user, 'Product List', 'create');
     const name = payload.name?.trim();
     if (!name) throw new BadRequestException('Product name is required.');
     const sku = payload.sku?.trim() || `SKU-${Date.now()}`;
+    const supplierIds = [...new Set((payload.supplierIds ?? []).map((id) => id.trim()).filter(Boolean))];
+    const manufacturerIds = [...new Set((payload.manufacturerIds ?? []).map((id) => id.trim()).filter(Boolean))];
+    await this.validateProductLinks(supplierIds, manufacturerIds);
     try {
-      return await this.prisma.item.create({ data: { sku, name, description: payload.description?.trim() || null, uom: payload.uom?.trim() || 'EA' } });
+      return await this.prisma.item.create({
+        data: {
+          sku,
+          name,
+          description: payload.description?.trim() || null,
+          uom: payload.uom?.trim() || 'EA',
+          ...(supplierIds.length ? { suppliers: { createMany: { data: supplierIds.map((supplierId) => ({ supplierId })) } } } : {}),
+          ...(manufacturerIds.length ? { manufacturers: { createMany: { data: manufacturerIds.map((manufacturerId) => ({ manufacturerId })) } } } : {}),
+        },
+        include: {
+          suppliers: { include: { supplier: { select: { id: true, name: true } } } },
+          manufacturers: { include: { manufacturer: { select: { id: true, name: true } } } },
+        },
+      });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A product with this SKU already exists.');
       throw error;
     }
   }
 
-  async updateProduct(id: string, payload: { name?: string; description?: string; uom?: string }) {
+  async updateProduct(user: any, id: string, payload: { name?: string; description?: string; uom?: string }) {
+    if (this.access.resolveBaseRole(user) === 'Local User') {
+      throw new ForbiddenException('Local Users can only update product supplier/manufacturer links.');
+    }
+    await this.access.assertScreenPermission(user, 'Product List', 'edit', false);
     const name = payload.name?.trim();
     if (payload.name !== undefined && !name) throw new BadRequestException('Product name is required.');
     try {
@@ -252,14 +310,40 @@ export class InquiryService {
     }
   }
 
-  async deleteProduct(id: string) {
+  async deleteProduct(user: any, id: string) {
+    await this.access.assertScreenPermission(user, 'Product List', 'delete');
     const result = await this.prisma.item.updateMany({ where: { id }, data: { isActive: false } });
     if (!result.count) throw new NotFoundException('Product not found.');
     return { success: true };
   }
 
-  async listRateSheets(actorId: string, inquiryNo: string) {
-    await this.findOne(actorId, inquiryNo);
+  async updateProductLinks(user: any, id: string, dto: ProductLinksDto) {
+    await this.access.assertScreenPermission(user, 'Product List', 'edit', false);
+    const product = await this.prisma.item.findUnique({ where: { id }, select: { id: true } });
+    if (!product) throw new NotFoundException('Product not found.');
+    const supplierIds = [...new Set(dto.supplierIds.map((value) => value.trim()).filter(Boolean))];
+    const manufacturerIds = [...new Set(dto.manufacturerIds.map((value) => value.trim()).filter(Boolean))];
+    await this.validateProductLinks(supplierIds, manufacturerIds);
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.itemSupplier.deleteMany({ where: { itemId: id } });
+      await tx.itemManufacturer.deleteMany({ where: { itemId: id } });
+      if (supplierIds.length) await tx.itemSupplier.createMany({ data: supplierIds.map((supplierId) => ({ itemId: id, supplierId })) });
+      if (manufacturerIds.length) await tx.itemManufacturer.createMany({ data: manufacturerIds.map((manufacturerId) => ({ itemId: id, manufacturerId })) });
+      return tx.item.findUniqueOrThrow({
+        where: { id },
+        select: {
+          id: true, sku: true, name: true, description: true, uom: true,
+          suppliers: { select: { supplierId: true, supplier: { select: { id: true, name: true } } } },
+          manufacturers: { select: { manufacturerId: true, manufacturer: { select: { id: true, name: true } } } },
+        },
+      });
+    });
+  }
+
+  async listRateSheets(user: any, inquiryNo: string) {
+    await this.findOne(user, inquiryNo);
+    await this.access.assertScreenPermission(user, 'Supplier Rate', 'view');
     return this.prisma.supplierRateSheet.findMany({
       where: { inquiryNo },
       include: {
@@ -270,8 +354,9 @@ export class InquiryService {
     });
   }
 
-  async addRateSheet(actorId: string, inquiryNo: string, dto: { inquiryItemId: string; supplierId: string; quotedRate: number; commissionPct?: number; isSelected?: boolean }) {
-    await this.findOne(actorId, inquiryNo);
+  async addRateSheet(user: any, inquiryNo: string, dto: { inquiryItemId: string; supplierId: string; quotedRate: number; commissionPct?: number; isSelected?: boolean }) {
+    await this.findOne(user, inquiryNo);
+    await this.access.assertScreenPermission(user, 'Supplier Rate', 'create');
     if ((dto.commissionPct ?? 0) > 100) throw new BadRequestException('Commission percentage cannot exceed 100.');
     const [item, supplier] = await Promise.all([
       this.prisma.inquiryItem.findFirst({ where: { id: dto.inquiryItemId, inquiryNo }, select: { id: true } }),
@@ -302,10 +387,11 @@ export class InquiryService {
     }
   }
 
-  async updateRateSheet(actorId: string, id: string, dto: UpdateSupplierRateSheetDto) {
+  async updateRateSheet(user: any, id: string, dto: UpdateSupplierRateSheetDto) {
+    await this.access.assertScreenPermission(user, 'Supplier Rate', 'edit');
     const current = await this.prisma.supplierRateSheet.findUnique({ where: { id }, select: { id: true, inquiryNo: true, inquiryItemId: true } });
     if (!current) throw new NotFoundException('Supplier rate sheet not found.');
-    await this.findOne(actorId, current.inquiryNo);
+    await this.findOne(user, current.inquiryNo);
     if (dto.commissionPct !== undefined && dto.commissionPct > 100) throw new BadRequestException('Commission percentage cannot exceed 100.');
     return this.prisma.$transaction(async (tx) => {
       if (dto.isSelected) await tx.supplierRateSheet.updateMany({ where: { inquiryItemId: current.inquiryItemId, id: { not: id } }, data: { isSelected: false } });
@@ -321,23 +407,95 @@ export class InquiryService {
     });
   }
 
-  async deleteRateSheet(actorId: string, id: string) {
+  async deleteRateSheet(user: any, id: string) {
+    await this.access.assertScreenPermission(user, 'Supplier Rate', 'delete');
     const rate = await this.prisma.supplierRateSheet.findUnique({ where: { id }, select: { id: true, inquiryNo: true } });
     if (!rate) throw new NotFoundException('Supplier rate sheet not found.');
-    await this.findOne(actorId, rate.inquiryNo);
+    await this.findOne(user, rate.inquiryNo);
     await this.prisma.supplierRateSheet.delete({ where: { id } });
     return { success: true };
   }
 
-  private async scopeWhere(actorId: string): Promise<Prisma.CustomerInquiryWhereInput> {
-    const actor = await this.prisma.user.findUnique({
-      where: { id: actorId },
-      select: { companyId: true, userRoles: { select: { role: { select: { name: true } } } } },
+  async sendInquiryEmail(user: any, inquiryNo: string, dto: SendInquiryEmailDto) {
+    await this.access.assertScreenPermission(user, 'Customer Inquiry', 'edit');
+    const inquiry = await this.findOne(user, inquiryNo);
+    const supplierIds = [...new Set(dto.supplierIds.map((id) => id.trim()).filter(Boolean))];
+    if (!supplierIds.length) throw new BadRequestException('Select at least one linked supplier.');
+    if (!dto.subject.trim()) throw new BadRequestException('Email subject is required.');
+
+    const productIds = inquiry.items.map((item) => item.productId);
+    const [suppliers, linkedSuppliers, settings] = await Promise.all([
+      this.prisma.supplier.findMany({
+        where: { id: { in: supplierIds }, isActive: true },
+        select: { id: true, name: true, email: true },
+      }),
+      this.prisma.itemSupplier.findMany({
+        where: { itemId: { in: productIds }, supplierId: { in: supplierIds } },
+        select: { supplierId: true },
+      }),
+      this.prisma.mailSetting.findUnique({ where: { id: 'default' } }),
+    ]);
+    if (suppliers.length !== supplierIds.length) throw new NotFoundException('One or more active suppliers were not found.');
+    const linkedIds = new Set(linkedSuppliers.map(({ supplierId }) => supplierId));
+    if (supplierIds.some((id) => !linkedIds.has(id))) {
+      throw new BadRequestException('Every selected supplier must be linked to an inquiry product.');
+    }
+    if (suppliers.some((supplier) => !supplier.email || !isEmail(supplier.email))) {
+      throw new BadRequestException('Every selected supplier must have a valid email address.');
+    }
+    if (!settings?.host || !settings.port || !settings.senderEmail) {
+      throw new BadRequestException('Complete Mail Setup before sending inquiry emails.');
+    }
+    const parseAddresses = (value?: string) => {
+      const addresses = value?.split(/[;,]/).map((part) => part.trim()).filter(Boolean) ?? [];
+      if (addresses.some((address) => !isEmail(address))) {
+        throw new BadRequestException('CC and BCC must contain valid email addresses.');
+      }
+      return addresses;
+    };
+
+    const secure = settings.security.toUpperCase() === 'SSL';
+    const cc = parseAddresses(dto.cc);
+    const bcc = parseAddresses(dto.bcc);
+    const transport = nodemailer.createTransport({
+      host: settings.host,
+      port: Number(settings.port),
+      secure,
+      requireTLS: !secure && settings.security.toUpperCase() === 'TLS',
+      ...(settings.username ? { auth: { user: settings.username, pass: settings.password } } : {}),
     });
-    if (!actor) throw new NotFoundException('Authenticated user not found.');
-    const broadScope = actor.userRoles.some(({ role }) => ['ADMIN', 'MANAGER'].includes(role.name.toUpperCase()));
-    if (broadScope && actor.companyId) return { createdBy: { companyId: actor.companyId } };
-    return { createdById: actorId };
+    const signature = settings.signature ? `\n\n${settings.signature}` : '';
+    try {
+      await transport.sendMail({
+        from: { name: settings.senderName || settings.senderEmail, address: settings.senderEmail },
+        to: suppliers.map(({ email }) => email as string),
+        cc,
+        bcc,
+        subject: dto.subject.trim(),
+        text: `${dto.message}${signature}`,
+        priority: (dto.priority ?? 'Normal').toLowerCase() as 'low' | 'normal' | 'high',
+      });
+    } catch {
+      throw new BadGatewayException('Could not send inquiry email. Verify Mail Setup and SMTP connectivity.');
+    } finally {
+      transport.close();
+    }
+    return { success: true, sentTo: suppliers.map(({ id, name, email }) => ({ id, name, email })) };
+  }
+
+  private async scopeWhere(user: any): Promise<Prisma.CustomerInquiryWhereInput> {
+    const scopeIds = await this.access.resolveScopeUserIds(user);
+    if (scopeIds === null) return {};
+    return { createdById: { in: scopeIds } };
+  }
+
+  private async validateProductLinks(supplierIds: string[], manufacturerIds: string[]) {
+    const [supplierCount, manufacturerCount] = await Promise.all([
+      this.prisma.supplier.count({ where: { id: { in: supplierIds }, isActive: true } }),
+      this.prisma.manufacturer.count({ where: { id: { in: manufacturerIds }, isActive: true } }),
+    ]);
+    if (supplierCount !== supplierIds.length) throw new NotFoundException('One or more active suppliers were not found.');
+    if (manufacturerCount !== manufacturerIds.length) throw new NotFoundException('One or more active manufacturers were not found.');
   }
 
   private async validateHeaderReferences(dto: Partial<CreateInquiryDto | UpdateInquiryDto>, companyId: string | null) {
