@@ -74,40 +74,6 @@ export class AccessService implements OnModuleInit {
         data: { baseRole: 'Super Admin', canCreateMaster: true },
       });
     }
-
-    const seedAdmins: Array<{ email: string; password: string; name: string }> = [
-      ...(process.env.SEED_ADMIN_EMAIL && process.env.SEED_ADMIN_PASSWORD
-        ? [{ email: process.env.SEED_ADMIN_EMAIL.toLowerCase(), password: process.env.SEED_ADMIN_PASSWORD, name: 'Administrator' }]
-        : []),
-      { email: 'admin@erp.com', password: 'admin123', name: 'Administrator' },
-      { email: 'admin@wisdomerp.com', password: 'Wisdom@Admin2026', name: 'Administrator' },
-    ];
-
-    for (const admin of seedAdmins) {
-      const existing = await this.prisma.user.findUnique({ where: { email: admin.email } });
-      if (!existing) {
-        await this.createUserRow({
-          name: admin.name,
-          email: admin.email,
-          password: admin.password,
-          role: 'Super Admin',
-          department: 'Management',
-          designation: 'Administrator',
-          canCreateMaster: true,
-        });
-        console.log(`[access] Seeded Super Admin ${admin.email}`);
-      } else if (!existing.department || !existing.canCreateMaster || existing.baseRole !== 'Super Admin') {
-        await this.prisma.user.update({
-          where: { id: existing.id },
-          data: {
-            baseRole: 'Super Admin',
-            canCreateMaster: true,
-            department: existing.department || 'Management',
-            designation: existing.designation || 'Administrator',
-          },
-        });
-      }
-    }
   }
 
   /* ---------- helpers ---------- */

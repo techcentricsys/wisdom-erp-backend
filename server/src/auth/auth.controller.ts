@@ -33,7 +33,7 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Get('profile')
   getProfile(@Req() req: any) {
-    return req.jwtUser;
+    return this.authService.profile(req.jwtUser.sub);
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
