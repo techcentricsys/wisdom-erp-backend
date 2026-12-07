@@ -101,7 +101,7 @@ The application will be running locally, with the frontend typically accessible 
 
 ### Run the backend with Docker Compose
 
-For local Compose runs, provide `DATABASE_URL` in the shell environment before starting the service. In GitHub Actions, configure `DATABASE_URL` as a repository secret; the Hostinger deployment workflow passes it to the service at runtime. Do not commit the connection string or add it to the Docker image.
+For local Compose runs, provide `DATABASE_URL`, `JWT_SECRET`, and `CORS_ORIGIN` in the shell environment before starting the service. For hosted deployments, configure them as runtime environment variables and keep secret values out of the repository and Docker image.
 
 From the repository root, build and start the backend image:
 
