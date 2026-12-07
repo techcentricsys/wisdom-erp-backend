@@ -4,12 +4,17 @@ import {
   UnauthorizedException,
   ConflictException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../database/prisma.service.js';
+import { SYSTEM_ROLE_IDS } from '../access/access-model.js';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+
+const MAX_FAILED_LOGINS = 5;
+const LOCK_DURATION_MS = 60_000;
 
 @Injectable()
 export class AuthService {
@@ -18,7 +23,46 @@ export class AuthService {
     private prisma: PrismaService,
   ) {}
 
-  // LOGIN API
+  private buildRoleNames(user: any): string[] {
+    return Array.from(
+      new Set(
+        [
+          ...(user.userRoles ?? []).map(({ role }: any) => role.name),
+          user.baseRole,
+        ].filter(Boolean),
+      ),
+    );
+  }
+
+  private formatUser(user: any) {
+    return {
+      id: user.id,
+      email: user.email,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      status: user.status,
+      companyId: user.companyId,
+      baseRole: user.baseRole,
+      department: user.department,
+      designation: user.designation,
+      managerId: user.managerId ?? null,
+      canCreateMaster: user.canCreateMaster,
+      roles: user.userRoles?.length
+        ? user.userRoles.map(({ role }: any) => ({
+            id: role.id,
+            name: role.name,
+          }))
+        : [
+            {
+              id:
+                SYSTEM_ROLE_IDS[user.baseRole as keyof typeof SYSTEM_ROLE_IDS] ??
+                'role-local-user',
+              name: user.baseRole,
+            },
+          ],
+    };
+  }
+
   async login(user: any) {
     if (
       !user?.email ||
@@ -26,9 +70,7 @@ export class AuthService {
       !user?.password ||
       typeof user.password !== 'string'
     ) {
-      throw new BadRequestException(
-        'Email and password are required.',
-      );
+      throw new BadRequestException('Email and password are required.');
     }
 
     const email = user.email.trim().toLowerCase();
@@ -44,21 +86,50 @@ export class AuthService {
       },
     });
 
-    if (
-      !existing ||
-      !existing.passwordHash ||
-      !(await bcrypt.compare(
-        user.password,
-        existing.passwordHash,
-      ))
-    ) {
-      throw new UnauthorizedException('Invalid credentials.');
+    if (!existing || !existing.passwordHash) {
+      throw new UnauthorizedException('Invalid email or password.');
     }
 
-    const roles = existing.userRoles.map(
-      ({ role }) => role.name,
-    );
+    if (existing.lockedUntil && existing.lockedUntil > new Date()) {
+      const waitSeconds = Math.ceil(
+        (existing.lockedUntil.getTime() - Date.now()) / 1000,
+      );
+      throw new ForbiddenException(
+        `Too many failed login attempts. Try again in ${waitSeconds}s.`,
+      );
+    }
 
+    const validPassword = await bcrypt.compare(
+      user.password,
+      existing.passwordHash,
+    );
+    if (!validPassword) {
+      const nextFails = existing.failedLogins + 1;
+      await this.prisma.user.update({
+        where: { id: existing.id },
+        data:
+          nextFails >= MAX_FAILED_LOGINS
+            ? {
+                failedLogins: 0,
+                lockedUntil: new Date(Date.now() + LOCK_DURATION_MS),
+              }
+            : { failedLogins: nextFails },
+      });
+      throw new UnauthorizedException('Invalid email or password.');
+    }
+
+    if (existing.status !== 'ACTIVE') {
+      throw new ForbiddenException(
+        'Account is inactive. Contact your administrator.',
+      );
+    }
+
+    await this.prisma.user.update({
+      where: { id: existing.id },
+      data: { failedLogins: 0, lockedUntil: null, lastLoginAt: new Date() },
+    });
+
+    const roles = this.buildRoleNames(existing);
     const accessToken = this.jwt.sign({
       sub: existing.id,
       email: existing.email,
@@ -67,22 +138,33 @@ export class AuthService {
 
     return {
       access_token: accessToken,
-      user: {
-        id: existing.id,
-        email: existing.email,
-        firstName: existing.firstName,
-        lastName: existing.lastName,
-        status: existing.status,
-        companyId: existing.companyId,
-        roles: existing.userRoles.map(({ role }) => ({
-          id: role.id,
-          name: role.name,
-        })),
-      },
+      user: this.formatUser(existing),
     };
   }
 
-  // SIGNUP API
+  async profile(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        userRoles: {
+          include: {
+            role: true,
+          },
+        },
+      },
+    });
+
+    if (!user || user.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Account is not active.');
+    }
+
+    return {
+      sub: user.id,
+      ...this.formatUser(user),
+      roles: this.buildRoleNames(user),
+    };
+  }
+
   async signup(data: any) {
     if (
       !data?.company?.name ||
@@ -91,9 +173,7 @@ export class AuthService {
       !data?.admin?.password ||
       !data?.admin?.full_name
     ) {
-      throw new BadRequestException(
-        'Required signup fields are missing.',
-      );
+      throw new BadRequestException('Required signup fields are missing.');
     }
 
     if (
@@ -105,10 +185,12 @@ export class AuthService {
 
     if (
       typeof data.admin.password !== 'string' ||
-      data.admin.password.length < 8
+      data.admin.password.length < 8 ||
+      !/[A-Za-z]/.test(data.admin.password) ||
+      !/\d/.test(data.admin.password)
     ) {
       throw new BadRequestException(
-        'Password must be at least 8 characters long.',
+        'Password must be at least 8 characters and include both letters and numbers.',
       );
     }
 
@@ -123,16 +205,47 @@ export class AuthService {
       );
     }
 
-    try {
-      const passwordHash = await bcrypt.hash(
-        data.admin.password,
-        12,
-      );
+    const [existingUser, existingCompany] = await Promise.all([
+      this.prisma.user.findUnique({
+        where: { email },
+        select: { id: true },
+      }),
+      this.prisma.company.findFirst({
+        where: { code: { equals: companyCode, mode: 'insensitive' } },
+        select: { id: true },
+      }),
+    ]);
 
-      // Create company, role, and user in one transaction
+    if (existingUser) {
+      throw new ConflictException('An account with this email already exists.');
+    }
+    if (existingCompany) {
+      throw new ConflictException('A company with this code already exists.');
+    }
+
+    try {
+      const passwordHash = await bcrypt.hash(data.admin.password, 12);
+
+      const superAdminRoleId = SYSTEM_ROLE_IDS['Super Admin'];
+      const adminRole = await this.prisma.role.upsert({
+        where: {
+          id: superAdminRoleId,
+        },
+        update: {
+          baseRole: 'Super Admin',
+          isSystem: true,
+        },
+        create: {
+          id: superAdminRoleId,
+          name: 'Super Admin',
+          description: 'Super Admin (system role)',
+          baseRole: 'Super Admin',
+          isSystem: true,
+        },
+      });
+
       const result = await this.prisma.$transaction(
         async (tx) => {
-          // 1. Create company
           const company = await tx.company.create({
             data: {
               name: companyName,
@@ -143,35 +256,25 @@ export class AuthService {
             },
           });
 
-          // 2. Find or create ADMIN role
-          const adminRole = await tx.role.upsert({
-            where: {
-              name: 'ADMIN',
-            },
-            update: {},
-            create: {
-              name: 'ADMIN',
-              description: 'Company Administrator',
-            },
-          });
-
-          // 3. Split full name
           const nameParts = fullName.split(/\s+/);
 
-          // 4. Create user and link company and role
           const user = await tx.user.create({
             data: {
               email,
               passwordHash,
               firstName: nameParts[0],
               lastName: nameParts.slice(1).join(' '),
-
+              baseRole: 'Super Admin',
+              canCreateMaster: true,
+              department: 'Management',
+              designation: 'Administrator',
+              status: 'ACTIVE',
+              lastLoginAt: new Date(),
               company: {
                 connect: {
                   id: company.id,
                 },
               },
-
               userRoles: {
                 create: {
                   role: {
@@ -196,45 +299,37 @@ export class AuthService {
             company,
           };
         },
+        { maxWait: 15_000, timeout: 20_000 },
       );
 
-      // 5. Get assigned roles
-      const roles = result.user.userRoles.map(
-        ({ role }) => role.name,
-      );
-
-      // 6. Generate JWT
+      const roles = this.buildRoleNames(result.user);
       const accessToken = this.jwt.sign({
         sub: result.user.id,
         email: result.user.email,
         roles,
       });
 
-      // 7. Return safe response
       return {
         access_token: accessToken,
-        user: {
-          id: result.user.id,
-          email: result.user.email,
-          firstName: result.user.firstName,
-          lastName: result.user.lastName,
-          status: result.user.status,
-          companyId: result.company.id,
-          roles: result.user.userRoles.map(({ role }) => ({
-            id: role.id,
-            name: role.name,
-          })),
-        },
+        user: this.formatUser(result.user),
       };
     } catch (error) {
-      // Handle duplicate email or company code
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
       ) {
-        throw new ConflictException(
-          'Email or company code already exists.',
-        );
+        const target = Array.isArray(error.meta?.target)
+          ? error.meta.target.map(String)
+          : [];
+        if (target.includes('email')) {
+          throw new ConflictException(
+            'An account with this email already exists.',
+          );
+        }
+        if (target.includes('code')) {
+          throw new ConflictException('A company with this code already exists.');
+        }
+        throw new ConflictException('Email or company code already exists.');
       }
 
       throw error;

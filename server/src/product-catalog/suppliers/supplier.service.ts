@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { throwCatalogError } from '../catalog-errors.js';
 import { CreateSupplierDto } from './dto/create-supplier.dto.js';
 import { UpdateSupplierDto } from './dto/update-supplier.dto.js';
 
@@ -18,9 +19,16 @@ export class SupplierService {
   }
 
   async create(dto: CreateSupplierDto) {
-    return this.prisma.supplier.create({
-      data: dto,
-    });
+    try {
+      return await this.prisma.supplier.create({
+        data: dto,
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Supplier',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async findAll() {
@@ -63,21 +71,34 @@ export class SupplierService {
     this.validateId(id);
     await this.findOne(id);
 
-    return this.prisma.supplier.update({
-      where: { id },
-      data: dto,
-    });
+    try {
+      return await this.prisma.supplier.update({
+        where: { id },
+        data: dto,
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Supplier',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async remove(id: string) {
     this.validateId(id);
     await this.findOne(id);
 
-    return this.prisma.supplier.update({
-      where: { id },
-      data: {
-        isActive: false,
-      },
-    });
+    try {
+      return await this.prisma.supplier.update({
+        where: { id },
+        data: {
+          isActive: false,
+        },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Supplier',
+      });
+    }
   }
 }

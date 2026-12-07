@@ -6,12 +6,15 @@ import {
   Param,
   Post,
   Put,
+  UseGuards,
 } from '@nestjs/common';
+import { AccessGuard } from '../../access/access.guard.js';
 import { CreateManufacturerDto } from './dto/create-manufacturer.dto.js';
 import { UpdateManufacturerDto } from './dto/update-manufacturer.dto.js';
 import { ManufacturerService } from './manufacturer.service.js';
 
 @Controller('manufacturers')
+@UseGuards(AccessGuard)
 export class ManufacturerController {
   constructor(private readonly manufacturerService: ManufacturerService) {}
 

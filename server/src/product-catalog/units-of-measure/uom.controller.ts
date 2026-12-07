@@ -6,12 +6,15 @@ import {
   Param,
   Post,
   Put,
+  UseGuards,
 } from '@nestjs/common';
+import { AccessGuard } from '../../access/access.guard.js';
 import { CreateUomDto } from './dto/create-uom.dto.js';
 import { UpdateUomDto } from './dto/update-uom.dto.js';
 import { UomService } from './uom.service.js';
 
 @Controller('units-of-measure')
+@UseGuards(AccessGuard)
 export class UomController {
   constructor(private readonly uomService: UomService) {}
 

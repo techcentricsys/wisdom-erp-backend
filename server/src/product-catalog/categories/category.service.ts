@@ -1,9 +1,11 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { throwCatalogError } from '../catalog-errors.js';
 import { CreateCategoryDto } from './dto/create-category.dto.js';
 import { UpdateCategoryDto } from './dto/update-category.dto.js';
 
@@ -35,18 +37,25 @@ export class CategoryService {
       internalParentId = parent.id;
     }
 
-    return this.prisma.itemCategory.create({
-      data: {
-        code: dto.code,
-        name: dto.name,
-        description: dto.description,
-        parentId: internalParentId,
-      },
-      include: {
-        parent: true,
-        children: true,
-      },
-    });
+    try {
+      return await this.prisma.itemCategory.create({
+        data: {
+          code: dto.code,
+          name: dto.name,
+          description: dto.description,
+          parentId: internalParentId,
+        },
+        include: {
+          parent: true,
+          children: true,
+        },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Category',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async findAll() {
@@ -92,22 +101,48 @@ export class CategoryService {
       }
     }
 
-    return this.prisma.itemCategory.update({
-      where: { id: existing.id },
-      data,
-      include: {
-        parent: true,
-        children: true,
-      },
-    });
+    try {
+      return await this.prisma.itemCategory.update({
+        where: { id: existing.id },
+        data,
+        include: {
+          parent: true,
+          children: true,
+        },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Category',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async remove(id: string) {
     const existing = await this.getCategoryById(id);
 
-    await this.prisma.itemCategory.delete({
-      where: { id: existing.id },
-    });
+    const [productCount, childCount] = await Promise.all([
+      this.prisma.item.count({ where: { categoryId: existing.id } }),
+      this.prisma.itemCategory.count({ where: { parentId: existing.id } }),
+    ]);
+
+    if (productCount > 0 || childCount > 0) {
+      throw new ConflictException(
+        'Cannot delete category because it is used by existing products or subcategories.',
+      );
+    }
+
+    try {
+      await this.prisma.itemCategory.delete({
+        where: { id: existing.id },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Category',
+        inUseMessage:
+          'Cannot delete category because it is used by existing products or subcategories.',
+      });
+    }
 
     return {
       message: 'Category deleted successfully',

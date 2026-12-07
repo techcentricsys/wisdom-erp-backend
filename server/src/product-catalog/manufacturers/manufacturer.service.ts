@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { throwCatalogError } from '../catalog-errors.js';
 import { CreateManufacturerDto } from './dto/create-manufacturer.dto.js';
 import { UpdateManufacturerDto } from './dto/update-manufacturer.dto.js';
 
@@ -8,9 +9,16 @@ export class ManufacturerService {
   constructor(private readonly prisma: PrismaService) {}
 
   async create(dto: CreateManufacturerDto) {
-    return this.prisma.manufacturer.create({
-      data: dto,
-    });
+    try {
+      return await this.prisma.manufacturer.create({
+        data: dto,
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Manufacturer',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async findAll() {
@@ -50,20 +58,33 @@ export class ManufacturerService {
   async update(id: string, dto: UpdateManufacturerDto) {
     await this.findOne(id);
 
-    return this.prisma.manufacturer.update({
-      where: { id },
-      data: dto,
-    });
+    try {
+      return await this.prisma.manufacturer.update({
+        where: { id },
+        data: dto,
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Manufacturer',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async remove(id: string) {
     await this.findOne(id);
 
-    return this.prisma.manufacturer.update({
-      where: { id },
-      data: {
-        isActive: false,
-      },
-    });
+    try {
+      return await this.prisma.manufacturer.update({
+        where: { id },
+        data: {
+          isActive: false,
+        },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Manufacturer',
+      });
+    }
   }
 }

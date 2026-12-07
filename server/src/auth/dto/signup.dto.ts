@@ -4,6 +4,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  Matches,
   MinLength,
   ValidateNested,
 } from 'class-validator';
@@ -37,6 +38,9 @@ export class AdminDto {
 
   @IsString()
   @MinLength(8)
+  @Matches(/(?=.*[A-Za-z])(?=.*\d)/, {
+    message: 'Password must contain both letters and numbers.',
+  })
   password: string;
 
   @IsString()

@@ -28,4 +28,4 @@ COPY --from=build /app ./
 
 EXPOSE 3000
 
-CMD ["npm", "run", "start:prod"]
+CMD ["sh", "-c", "(npx prisma migrate deploy || (sleep 5 && npx prisma migrate deploy)) && exec node dist/main"]

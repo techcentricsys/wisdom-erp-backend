@@ -1,9 +1,13 @@
 import { Module } from '@nestjs/common';
+import { JwtModule } from '@nestjs/jwt';
+import 'dotenv/config';
+import { AccessGuard } from '../access/access.guard.js';
 import { DatabaseModule } from '../database/database.module.js';
 import { CategoryController } from './categories/category.controller.js';
 import { CategoryService } from './categories/category.service.js';
 import { ManufacturerController } from './manufacturers/manufacturer.controller.js';
 import { ManufacturerService } from './manufacturers/manufacturer.service.js';
+import { ProductCatalogSeedService } from './product-catalog.seed.js';
 import { ProductTypeController } from './product-types/product-type.controller.js';
 import { ProductTypeService } from './product-types/product-type.service.js';
 import { ProductController } from './products/product.controller.js';
@@ -14,7 +18,13 @@ import { UomController } from './units-of-measure/uom.controller.js';
 import { UomService } from './units-of-measure/uom.service.js';
 
 @Module({
-  imports: [DatabaseModule],
+  imports: [
+    DatabaseModule,
+    JwtModule.register({
+      secret: process.env.JWT_SECRET,
+      signOptions: { expiresIn: '8h' },
+    }),
+  ],
   controllers: [
     CategoryController,
     ProductTypeController,
@@ -30,6 +40,8 @@ import { UomService } from './units-of-measure/uom.service.js';
     ProductService,
     SupplierService,
     ManufacturerService,
+    ProductCatalogSeedService,
+    AccessGuard,
   ],
 })
 export class ProductCatalogModule {}

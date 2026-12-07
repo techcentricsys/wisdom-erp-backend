@@ -1,9 +1,11 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { throwCatalogError } from '../catalog-errors.js';
 import { CreateUomDto } from './dto/create-uom.dto.js';
 import { UpdateUomDto } from './dto/update-uom.dto.js';
 
@@ -18,12 +20,19 @@ export class UomService {
   }
 
   async create(dto: CreateUomDto) {
-    return this.prisma.unitOfMeasure.create({
-      data: {
-        code: dto.code,
-        description: dto.description,
-      },
-    });
+    try {
+      return await this.prisma.unitOfMeasure.create({
+        data: {
+          code: dto.code,
+          description: dto.description,
+        },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Unit of measure',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async findAll() {
@@ -52,18 +61,47 @@ export class UomService {
     this.validateId(id);
     await this.findOne(id);
 
-    return this.prisma.unitOfMeasure.update({
-      where: { id },
-      data: dto,
-    });
+    try {
+      return await this.prisma.unitOfMeasure.update({
+        where: { id },
+        data: dto,
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Unit of measure',
+        duplicateField: 'code',
+      });
+    }
   }
 
   async remove(id: string) {
     this.validateId(id);
-    await this.findOne(id);
+    const existing = await this.findOne(id);
 
-    return this.prisma.unitOfMeasure.delete({
-      where: { id },
+    const usedCount = await this.prisma.item.count({
+      where: {
+        OR: [
+          { defaultUomId: id },
+          { uom: { equals: existing.code, mode: 'insensitive' } },
+        ],
+      },
     });
+    if (usedCount > 0) {
+      throw new ConflictException(
+        'Cannot delete unit of measure because it is used by existing products.',
+      );
+    }
+
+    try {
+      return await this.prisma.unitOfMeasure.delete({
+        where: { id },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Unit of measure',
+        inUseMessage:
+          'Cannot delete unit of measure because it is used by existing products.',
+      });
+    }
   }
 }

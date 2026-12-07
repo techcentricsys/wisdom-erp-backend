@@ -25,6 +25,9 @@ export const SETUP_KINDS = [
   'paymentTerm',
   'currency',
   'checklist',
+  'productCategory',
+  'productType',
+  'productUnit',
 ] as const;
 
 export type SetupKind = (typeof SETUP_KINDS)[number];
