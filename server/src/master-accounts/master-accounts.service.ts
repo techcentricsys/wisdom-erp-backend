@@ -427,7 +427,7 @@ export class MasterAccountsService {
   }
 
   async assignCustomer(user: any, id: string, dto: AssignCustomerDto) {
-    await this.access.assertScreenPermission(user, 'Customer Assignment', 'edit');
+    await this.access.assertScreenPermission(user, 'Customer Assignment', 'edit', false);
 
     const existing = await this.prisma.masterAccount.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Customer account not found.');

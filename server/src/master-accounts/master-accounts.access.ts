@@ -45,12 +45,14 @@ export class MasterAccountsAccess {
     user: any,
     screenLabel: string,
     action: Action,
+    requireMasterGrant = true,
   ): Promise<void> {
     const baseRole = this.resolveBaseRole(user);
     if (baseRole === 'Super Admin') return;
 
     if (
       ['create', 'edit', 'delete'].includes(action) &&
+      requireMasterGrant &&
       !this.canMaintainMasters(user)
     ) {
       throw new ForbiddenException(

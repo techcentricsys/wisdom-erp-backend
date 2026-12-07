@@ -6,6 +6,7 @@ import {
   IsDateString,
   IsNumber,
   IsOptional,
+  IsIn,
   IsString,
   Min,
   ValidateNested,
@@ -200,4 +201,39 @@ export class UpdateSupplierRateSheetDto {
   @IsOptional()
   @IsBoolean()
   isSelected?: boolean;
+}
+
+export class ProductLinksDto {
+  @IsArray()
+  @IsString({ each: true })
+  supplierIds!: string[];
+
+  @IsArray()
+  @IsString({ each: true })
+  manufacturerIds!: string[];
+}
+
+export class SendInquiryEmailDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @IsString({ each: true })
+  supplierIds!: string[];
+
+  @IsString()
+  subject!: string;
+
+  @IsString()
+  message!: string;
+
+  @IsOptional()
+  @IsIn(['Low', 'Normal', 'High'])
+  priority?: 'Low' | 'Normal' | 'High';
+
+  @IsOptional()
+  @IsString()
+  cc?: string;
+
+  @IsOptional()
+  @IsString()
+  bcc?: string;
 }
