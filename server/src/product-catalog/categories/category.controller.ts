@@ -6,12 +6,15 @@ import {
   Param,
   Post,
   Put,
+  UseGuards,
 } from '@nestjs/common';
+import { AccessGuard } from '../../access/access.guard.js';
 import { CategoryService } from './category.service.js';
 import { CreateCategoryDto } from './dto/create-category.dto.js';
 import { UpdateCategoryDto } from './dto/update-category.dto.js';
 
 @Controller('product-categories')
+@UseGuards(AccessGuard)
 export class CategoryController {
   constructor(private readonly categoryService: CategoryService) {}
 

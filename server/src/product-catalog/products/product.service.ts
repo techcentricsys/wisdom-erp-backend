@@ -1,9 +1,11 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { throwCatalogError } from '../catalog-errors.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
 
@@ -63,26 +65,33 @@ export class ProductService {
       this.validateId(manufacturer.manufacturerId, 'Manufacturer');
     });
 
-    return this.prisma.item.create({
-      data: {
-        ...productData,
-        suppliers: suppliers?.length
-          ? {
-              createMany: {
-                data: suppliers,
-              },
-            }
-          : undefined,
-        manufacturers: manufacturers?.length
-          ? {
-              createMany: {
-                data: manufacturers,
-              },
-            }
-          : undefined,
-      },
-      include: this.productRelations,
-    });
+    try {
+      return await this.prisma.item.create({
+        data: {
+          ...productData,
+          suppliers: suppliers?.length
+            ? {
+                createMany: {
+                  data: suppliers,
+                },
+              }
+            : undefined,
+          manufacturers: manufacturers?.length
+            ? {
+                createMany: {
+                  data: manufacturers,
+                },
+              }
+            : undefined,
+        },
+        include: this.productRelations,
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Product',
+        duplicateField: 'SKU or supplier product code',
+      });
+    }
   }
 
   async findAll() {
@@ -143,47 +152,75 @@ export class ProductService {
       this.validateId(manufacturer.manufacturerId, 'Manufacturer');
     });
 
-    return this.prisma.item.update({
-      where: { id },
-      data: {
-        ...productData,
-        suppliers:
-          suppliers !== undefined
-            ? {
-                deleteMany: {},
-                ...(suppliers.length
-                  ? {
-                      createMany: {
-                        data: suppliers,
-                      },
-                    }
-                  : {}),
-              }
-            : undefined,
-        manufacturers:
-          manufacturerIds !== undefined
-            ? {
-                deleteMany: {},
-                ...(manufacturers?.length
-                  ? {
-                      createMany: {
-                        data: manufacturers,
-                      },
-                    }
-                  : {}),
-              }
-            : undefined,
-      },
-      include: this.productRelations,
-    });
+    try {
+      return await this.prisma.item.update({
+        where: { id },
+        data: {
+          ...productData,
+          suppliers:
+            suppliers !== undefined
+              ? {
+                  deleteMany: {},
+                  ...(suppliers.length
+                    ? {
+                        createMany: {
+                          data: suppliers,
+                        },
+                      }
+                    : {}),
+                }
+              : undefined,
+          manufacturers:
+            manufacturerIds !== undefined
+              ? {
+                  deleteMany: {},
+                  ...(manufacturers?.length
+                    ? {
+                        createMany: {
+                          data: manufacturers,
+                        },
+                      }
+                    : {}),
+                }
+              : undefined,
+        },
+        include: this.productRelations,
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Product',
+        duplicateField: 'SKU or supplier product code',
+      });
+    }
   }
 
   async remove(id: string) {
     this.validateId(id);
     await this.findOne(id);
 
-    return this.prisma.item.delete({
-      where: { id },
-    });
+    const [inquiryRefs, poRefs, salesRefs, stockRefs] = await Promise.all([
+      this.prisma.inquiryItem.count({ where: { productId: id } }),
+      this.prisma.purchaseOrderItem.count({ where: { itemId: id } }),
+      this.prisma.salesOrderItem.count({ where: { itemId: id } }),
+      this.prisma.stock.count({ where: { itemId: id } }),
+    ]);
+
+    if (inquiryRefs + poRefs + salesRefs + stockRefs > 0) {
+      throw new ConflictException(
+        'Cannot delete product because it is used in existing inquiries, orders, or stock.',
+      );
+    }
+
+    try {
+      return await this.prisma.item.delete({
+        where: { id },
+      });
+    } catch (error) {
+      throwCatalogError(error, {
+        entity: 'Product',
+        inUseMessage:
+          'Cannot delete product because it is used in existing inquiries, orders, or stock.',
+      });
+    }
   }
 }

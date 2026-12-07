@@ -6,12 +6,15 @@ import {
   Param,
   Post,
   Put,
+  UseGuards,
 } from '@nestjs/common';
+import { AccessGuard } from '../../access/access.guard.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
 import { ProductService } from './product.service.js';
 
 @Controller('products')
+@UseGuards(AccessGuard)
 export class ProductController {
   constructor(private readonly productService: ProductService) {}
 

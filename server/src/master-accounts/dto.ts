@@ -27,7 +27,16 @@ export const ACCOUNT_TYPES = [
 export type AccountType = (typeof ACCOUNT_TYPES)[number];
 
 export const ACCOUNT_STATUSES = ['Active', 'Inactive'] as const;
-export const BANK_TYPES = ['PRIMARY', 'INTERMEDIATE'] as const;
+export const BANK_TYPES = [
+  'PRIMARY',
+  'INTERMEDIATE',
+  'SECONDARY',
+  'TERTIARY',
+  'ADDITIONAL',
+  'BANK_1',
+  'BANK_2',
+  'BANK_3',
+] as const;
 
 const SWIFT_RULE = /^[A-Za-z]{4}[A-Za-z]{2}[A-Za-z0-9]{2}([A-Za-z0-9]{3})?$/;
 const SWIFT_MSG = 'SWIFT code must be 8 or 11 alphanumeric characters.';
@@ -247,7 +256,7 @@ export class CreateMasterAccountDto {
 
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(2)
+  @ArrayMaxSize(3)
   @ValidateNested({ each: true })
   @Type(() => BankDetailDto)
   bankDetails?: BankDetailDto[];
@@ -363,7 +372,7 @@ export class UpdateMasterAccountDto {
 
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(2)
+  @ArrayMaxSize(3)
   @ValidateNested({ each: true })
   @Type(() => BankDetailDto)
   bankDetails?: BankDetailDto[];

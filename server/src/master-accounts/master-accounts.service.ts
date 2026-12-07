@@ -76,7 +76,9 @@ export class MasterAccountsService {
 
   private mapBankDetails(banks?: BankDetailDto[]) {
     return (banks ?? []).map((b, idx) => ({
-      bankType: b.bankType ?? (idx === 0 ? 'PRIMARY' : 'INTERMEDIATE'),
+      bankType:
+        b.bankType ??
+        (idx === 0 ? 'PRIMARY' : idx === 1 ? 'INTERMEDIATE' : 'SECONDARY'),
       bankName: b.bankName.trim(),
       branch: clean(b.branch) ?? null,
       accountNo: clean(b.accountNo) ?? null,
@@ -218,7 +220,7 @@ export class MasterAccountsService {
 
     return this.prisma.masterAccount.findMany({
       where,
-      include: { bankDetails: true },
+      include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
       orderBy: { createdAt: 'desc' },
     });
   }
@@ -265,7 +267,7 @@ export class MasterAccountsService {
             }
           : {}),
       },
-      include: { bankDetails: true },
+      include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
       orderBy: { createdAt: 'desc' },
     });
 
@@ -282,7 +284,7 @@ export class MasterAccountsService {
   async getById(user: any, id: string) {
     const account = await this.prisma.masterAccount.findUnique({
       where: { id },
-      include: { bankDetails: true },
+      include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
     });
 
     if (!account) throw new NotFoundException('Account not found.');
@@ -328,7 +330,7 @@ export class MasterAccountsService {
         createdBy: user.id,
         ...(bankRows.length ? { bankDetails: { create: bankRows } } : {}),
       },
-      include: { bankDetails: true },
+      include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
     });
 
     await this.syncAccountToDownstream(created);
@@ -387,7 +389,7 @@ export class MasterAccountsService {
             ? { contacts: dto.contacts as unknown as Prisma.InputJsonValue }
             : {}),
         },
-        include: { bankDetails: true },
+        include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
       });
     });
 
