@@ -22,7 +22,13 @@ jobs:
           script_stop: true
           script: |
             cd /opt/applications/wisdom-erp/backend
-            cp -f docker-compose.yml /tmp/docker-compose.vps.bak
+            if [ ! -f docker-compose.vps.yml ] && [ -f /tmp/docker-compose.vps.bak ]; then
+              cp /tmp/docker-compose.vps.bak docker-compose.vps.yml
+            fi
             git checkout -- docker-compose.yml
             git pull origin main
-            docker compose up -d --build
+            if [ -f docker-compose.vps.yml ]; then
+              docker compose -f docker-compose.vps.yml up -d --build
+            else
+              docker compose up -d --build
+            fi
