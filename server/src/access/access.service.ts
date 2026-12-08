@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../database/prisma.service.js';
+import { CacheService } from '../database/cache.service.js';
 import {
   ALL_SCREENS, BASE_ROLES, BaseRole, CUSTOM_BASE_ROLES, SYSTEM_ROLE_IDS, ACTIONS,
   Matrix, normalizePermissions, seedPermissions,
@@ -10,70 +11,106 @@ import {
 const MAX_FAILS = 5;
 const LOCK_MS = 60_000;
 const ROLE_NAME_MAX = 40;
+const ACCESS_TTL_MS = 60_000;
+const USER_TTL_MS = 30_000;
 const cap = (s: string) => s.trim().replace(/\s+/g, ' ');
 
 @Injectable()
 export class AccessService implements OnModuleInit {
-  constructor(private readonly prisma: PrismaService, private readonly jwt: JwtService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwt: JwtService,
+    private readonly cache: CacheService,
+  ) {}
 
-  /* ---------- start-up seed: 3 system roles + first Super Admin ---------- */
+  private invalidateAuthAndAccess() {
+    this.cache.invalidatePrefixes('auth:', 'access:', 'perm:', 'scope:');
+  }
+
+  /* ---------- start-up seed: 3 system roles + permissions ---------- */
   async onModuleInit() {
+    const systemRoleIds = BASE_ROLES.map((base) => SYSTEM_ROLE_IDS[base]);
+    const [existingRoles, existingPerms, adminRoles] = await Promise.all([
+      this.prisma.role.findMany({ where: { id: { in: systemRoleIds } }, select: { id: true, isSystem: true, baseRole: true } }),
+      this.prisma.roleScreenPermission.findMany({
+        where: { roleId: { in: systemRoleIds } },
+        select: { roleId: true, screenLabel: true },
+      }),
+      this.prisma.role.findMany({
+        where: { name: { in: ['ADMIN', 'Super Admin'] } },
+        select: { id: true, baseRole: true },
+      }),
+    ]);
+
+    const roleById = new Map(existingRoles.map((r) => [r.id, r]));
+    await Promise.all(
+      BASE_ROLES.map((base) => {
+        const id = SYSTEM_ROLE_IDS[base];
+        const found = roleById.get(id);
+        if (!found) {
+          return this.prisma.role.create({
+            data: { id, name: base, description: `${base} (system role)`, baseRole: base, isSystem: true },
+          });
+        }
+        if (!found.isSystem || found.baseRole !== base) {
+          return this.prisma.role.update({
+            where: { id },
+            data: { isSystem: true, baseRole: base },
+          });
+        }
+        return Promise.resolve();
+      }),
+    );
+
+    const existingSet = new Set(existingPerms.map((p) => `${p.roleId}::${p.screenLabel}`));
+    const missingPerms: Array<{
+      roleId: string;
+      screenLabel: string;
+      canAccess: boolean;
+      canView: boolean;
+      canCreate: boolean;
+      canEdit: boolean;
+      canDelete: boolean;
+    }> = [];
+
     for (const base of BASE_ROLES) {
-      const id = SYSTEM_ROLE_IDS[base];
-      const role = await this.prisma.role.upsert({
-        where: { id },
-        update: { isSystem: true, baseRole: base },
-        create: { id, name: base, description: `${base} (system role)`, baseRole: base, isSystem: true },
-      });
-      const have = await this.prisma.roleScreenPermission.count({ where: { roleId: role.id } });
-      if (have === 0) {
-        await this.writeMatrix(role.id, seedPermissions(base));
-      } else if (have < ALL_SCREENS.length) {
-        const existing = await this.prisma.roleScreenPermission.findMany({
-          where: { roleId: role.id },
-          select: { screenLabel: true },
-        });
-        const existingLabels = new Set(existing.map((r) => r.screenLabel));
-        const defaults = seedPermissions(base);
-        const missing = ALL_SCREENS.filter((s) => !existingLabels.has(s.label)).map((s) => ({
-          roleId: role.id,
-          screenLabel: s.label,
-          canAccess: defaults[s.label].access,
-          canView: defaults[s.label].view,
-          canCreate: defaults[s.label].create,
-          canEdit: defaults[s.label].edit,
-          canDelete: defaults[s.label].delete,
-        }));
-        if (missing.length) {
-          await this.prisma.roleScreenPermission.createMany({ data: missing });
+      const roleId = SYSTEM_ROLE_IDS[base];
+      const defaults = seedPermissions(base);
+      for (const s of ALL_SCREENS) {
+        if (!existingSet.has(`${roleId}::${s.label}`)) {
+          missingPerms.push({
+            roleId,
+            screenLabel: s.label,
+            canAccess: defaults[s.label].access,
+            canView: defaults[s.label].view,
+            canCreate: defaults[s.label].create,
+            canEdit: defaults[s.label].edit,
+            canDelete: defaults[s.label].delete,
+          });
         }
       }
     }
 
-    const adminRoles = await this.prisma.role.findMany({
-      where: { name: { in: ['ADMIN', 'Super Admin'] } },
-      select: { id: true, baseRole: true },
-    });
-    for (const r of adminRoles) {
-      if (r.baseRole !== 'Super Admin') {
-        await this.prisma.role.update({
-          where: { id: r.id },
-          data: { baseRole: 'Super Admin' },
-        });
-      }
-    }
+    const fixRoleUpdates = adminRoles
+      .filter((r) => r.baseRole !== 'Super Admin')
+      .map((r) => this.prisma.role.update({ where: { id: r.id }, data: { baseRole: 'Super Admin' } }));
     const adminRoleIds = adminRoles.map((r) => r.id);
-    if (adminRoleIds.length) {
-      await this.prisma.user.updateMany({
-        where: {
-          OR: [
-            { baseRole: 'Super Admin' },
-            { userRoles: { some: { roleId: { in: adminRoleIds } } } },
-          ],
-        },
-        data: { baseRole: 'Super Admin', canCreateMaster: true },
-      });
-    }
+
+    await Promise.all([
+      missingPerms.length ? this.prisma.roleScreenPermission.createMany({ data: missingPerms }) : Promise.resolve(),
+      ...fixRoleUpdates,
+      adminRoleIds.length
+        ? this.prisma.user.updateMany({
+            where: {
+              AND: [
+                { OR: [{ baseRole: { not: 'Super Admin' } }, { canCreateMaster: false }] },
+                { OR: [{ baseRole: 'Super Admin' }, { userRoles: { some: { roleId: { in: adminRoleIds } } } }] },
+              ],
+            },
+            data: { baseRole: 'Super Admin', canCreateMaster: true },
+          })
+        : Promise.resolve(),
+    ]);
   }
 
   /* ---------- helpers ---------- */
@@ -91,10 +128,12 @@ export class AccessService implements OnModuleInit {
   }
 
   private async matrixOf(roleId: string, baseRole: BaseRole): Promise<Matrix> {
-    const rows = await this.prisma.roleScreenPermission.findMany({ where: { roleId } });
-    const raw: Record<string, any> = {};
-    for (const r of rows) raw[r.screenLabel] = { access: r.canAccess, view: r.canView, create: r.canCreate, edit: r.canEdit, delete: r.canDelete };
-    return normalizePermissions(raw, baseRole);
+    return this.cache.getOrSet(`perm:matrix:${roleId}:${baseRole}`, ACCESS_TTL_MS, async () => {
+      const rows = await this.prisma.roleScreenPermission.findMany({ where: { roleId } });
+      const raw: Record<string, any> = {};
+      for (const r of rows) raw[r.screenLabel] = { access: r.canAccess, view: r.canView, create: r.canCreate, edit: r.canEdit, delete: r.canDelete };
+      return normalizePermissions(raw, baseRole);
+    });
   }
 
   private publicUser(u: any, roleName?: string) {
@@ -116,7 +155,13 @@ export class AccessService implements OnModuleInit {
   }
 
   private async withRoleNames(users: any[]) {
-    const roles = await this.prisma.role.findMany();
+    if (users.length === 1 && users[0]?.userRoles?.[0]?.role?.name) {
+      const u = users[0];
+      return [this.publicUser(u, u.userRoles[0].role.name)];
+    }
+    const roles = await this.cache.getOrSet('access:role-names', ACCESS_TTL_MS, () =>
+      this.prisma.role.findMany({ select: { id: true, name: true } }),
+    );
     const names = new Map<string, string>(roles.map((r: any) => [r.id, r.name] as [string, string]));
     return users.map((u) => {
       const rid = u.userRoles?.[0]?.roleId ?? SYSTEM_ROLE_IDS[u.baseRole as BaseRole];
@@ -192,24 +237,36 @@ export class AccessService implements OnModuleInit {
 
   /** current user + their permission matrix */
   async me(user: any) {
-    const [pub] = await this.withRoleNames([user]);
-    const roleId = pub.roleId;
-    return { user: pub, permissions: await this.matrixOf(roleId, user.baseRole) };
+    return this.cache.getOrSet(`access:me:${user.id}`, USER_TTL_MS, async () => {
+      const [pub] = await this.withRoleNames([user]);
+      const roleId = pub.roleId;
+      return { user: pub, permissions: await this.matrixOf(roleId, user.baseRole) };
+    });
   }
 
   async changePassword(user: any, d: { current: string; next: string }) {
     if (!user.passwordHash || !(await bcrypt.compare(d.current, user.passwordHash))) throw new BadRequestException('Current password is wrong.');
     await this.prisma.user.update({ where: { id: user.id }, data: { passwordHash: await bcrypt.hash(d.next, 10) } });
+    this.invalidateAuthAndAccess();
     return { ok: true };
   }
 
   /* ---------- users (Super Admin) ---------- */
   async listUsers() {
-    return this.withRoleNames(await this.prisma.user.findMany({ include: { userRoles: true }, orderBy: { createdAt: 'asc' } }));
+    return this.cache.getOrSet('access:users', USER_TTL_MS, async () =>
+      this.withRoleNames(
+        await this.prisma.user.findMany({
+          relationLoadStrategy: 'join',
+          include: { userRoles: true },
+          orderBy: { createdAt: 'asc' },
+        }),
+      ),
+    );
   }
 
   async createUser(d: any) {
     const u = await this.createUserRow(d);
+    this.invalidateAuthAndAccess();
     return (await this.withRoleNames([u]))[0];
   }
 
@@ -244,21 +301,45 @@ export class AccessService implements OnModuleInit {
       await this.prisma.userRole.deleteMany({ where: { userId: id } });
       await this.prisma.userRole.create({ data: { userId: id, roleId: newRole.id } });
     }
-    return (await this.withRoleNames([await this.prisma.user.findUniqueOrThrow({ where: { id }, include: { userRoles: true } })]))[0];
+    this.invalidateAuthAndAccess();
+    return (await this.withRoleNames([await this.prisma.user.findUniqueOrThrow({ relationLoadStrategy: 'join', where: { id }, include: { userRoles: true } })]))[0];
   }
 
   /* ---------- roles (Super Admin) ---------- */
   async listRoles() {
-    const roles = await this.prisma.role.findMany({ orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }], include: { userRoles: true } });
-    const out = [];
-    for (const r of roles) {
-      out.push({
-        id: r.id, name: r.name, baseRole: r.baseRole, isSystem: r.isSystem,
+    return this.cache.getOrSet('access:roles', ACCESS_TTL_MS, async () => {
+      const [roles, allPerms] = await Promise.all([
+        this.prisma.role.findMany({
+          relationLoadStrategy: 'join',
+          orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
+          include: { userRoles: { select: { userId: true } } },
+        }),
+        this.prisma.roleScreenPermission.findMany(),
+      ]);
+      const rawByRole = new Map<string, Record<string, any>>();
+      for (const p of allPerms) {
+        let map = rawByRole.get(p.roleId);
+        if (!map) {
+          map = {};
+          rawByRole.set(p.roleId, map);
+        }
+        map[p.screenLabel] = {
+          access: p.canAccess,
+          view: p.canView,
+          create: p.canCreate,
+          edit: p.canEdit,
+          delete: p.canDelete,
+        };
+      }
+      return roles.map((r) => ({
+        id: r.id,
+        name: r.name,
+        baseRole: r.baseRole,
+        isSystem: r.isSystem,
         memberCount: r.userRoles.length,
-        permissions: await this.matrixOf(r.id, r.baseRole as BaseRole),
-      });
-    }
-    return out;
+        permissions: normalizePermissions(rawByRole.get(r.id) ?? {}, r.baseRole as BaseRole),
+      }));
+    });
   }
 
   async createRole(d: { name: string; baseRole: string; copyFromId?: string }) {
@@ -275,19 +356,39 @@ export class AccessService implements OnModuleInit {
     } else start = seedPermissions(d.baseRole as BaseRole);
     const role = await this.prisma.role.create({ data: { name, baseRole: d.baseRole, isSystem: false } });
     await this.writeMatrix(role.id, start);
-    return (await this.listRoles()).find((r) => r.id === role.id);
+    this.invalidateAuthAndAccess();
+    return {
+      id: role.id,
+      name: role.name,
+      baseRole: role.baseRole,
+      isSystem: role.isSystem,
+      memberCount: 0,
+      permissions: start,
+    };
   }
 
   async savePermissions(id: string, perms: Record<string, Record<string, boolean>>) {
-    const role = await this.prisma.role.findUnique({ where: { id } });
+    const role = await this.prisma.role.findUnique({
+      where: { id },
+      include: { _count: { select: { userRoles: true } } },
+    });
     if (!role) throw new NotFoundException('Role not found.');
     if (role.baseRole === 'Super Admin') throw new ForbiddenException('Super Admin permissions cannot be changed.');
     for (const [label, cell] of Object.entries(perms)) {
       if (!ALL_SCREENS.some((s) => s.label === label)) throw new BadRequestException(`Unknown screen: ${label}`);
       for (const k of Object.keys(cell)) if (!(ACTIONS as readonly string[]).includes(k)) throw new BadRequestException(`Unknown action: ${k}`);
     }
-    await this.writeMatrix(id, normalizePermissions(perms, role.baseRole as BaseRole));
-    return (await this.listRoles()).find((r) => r.id === id);
+    const nextMatrix = normalizePermissions(perms, role.baseRole as BaseRole);
+    await this.writeMatrix(id, nextMatrix);
+    this.invalidateAuthAndAccess();
+    return {
+      id: role.id,
+      name: role.name,
+      baseRole: role.baseRole,
+      isSystem: role.isSystem,
+      memberCount: role._count.userRoles,
+      permissions: nextMatrix,
+    };
   }
 
   async deleteRole(id: string) {
@@ -296,6 +397,7 @@ export class AccessService implements OnModuleInit {
     if (role.isSystem) throw new ForbiddenException('System roles cannot be deleted.');
     if (role.userRoles.length) throw new BadRequestException('Role is still assigned to users. Move them first.');
     await this.prisma.role.delete({ where: { id } });
+    this.invalidateAuthAndAccess();
     return { ok: true };
   }
 }

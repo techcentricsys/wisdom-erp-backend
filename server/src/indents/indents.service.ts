@@ -143,6 +143,7 @@ export class IndentsService {
 
   private async findIndentOrFail(noOrId: string) {
     const indent = await this.prisma.indent.findFirst({
+      relationLoadStrategy: 'join',
       where: { OR: [{ no: noOrId }, { id: noOrId }] },
       include: { items: true },
     });
@@ -228,6 +229,7 @@ export class IndentsService {
     const where = this.buildWhere(scopeIds, query);
 
     const rows = await this.prisma.indent.findMany({
+      relationLoadStrategy: 'join',
       where,
       include: { items: true },
       orderBy: { createdAt: 'desc' },
@@ -243,6 +245,7 @@ export class IndentsService {
     const where = this.buildWhere(scopeIds, query);
 
     const rows = await this.prisma.indent.findMany({
+      relationLoadStrategy: 'join',
       where,
       include: { items: true },
       orderBy: { createdAt: 'desc' },

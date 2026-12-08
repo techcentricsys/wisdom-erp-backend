@@ -78,6 +78,7 @@ export class PurchaseOrdersService {
 
   private async findOrFail(tx: any, no: string, includeIndent = true) {
     const row = await tx.purchaseOrder.findUnique({
+      relationLoadStrategy: 'join',
       where: { orderNo: no },
       include: {
         items: true,
@@ -215,16 +216,19 @@ export class PurchaseOrdersService {
   async options(user: any) {
     await this.access.assertScreenPermission(user, 'Purchase Order', 'view');
     const scopeIds = await this.access.resolveScopeUserIds(user);
-    const indents = await this.prisma.indent.findMany({
-      where: {
-        status: 'Active',
-        poStatus: 'PO Pending',
-        ...(scopeIds ? { createdBy: { in: scopeIds } } : {}),
-      },
-      include: { items: true },
-      orderBy: { createdAt: 'desc' },
-    });
-    const nextPoNo = await this.prisma.$transaction((tx) => this.nextNumber(tx));
+    const [indents, nextPoNo] = await Promise.all([
+      this.prisma.indent.findMany({
+        relationLoadStrategy: 'join',
+        where: {
+          status: 'Active',
+          poStatus: 'PO Pending',
+          ...(scopeIds ? { createdBy: { in: scopeIds } } : {}),
+        },
+        include: { items: true },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.nextNumber(this.prisma),
+    ]);
     return {
       nextPoNo,
       indents: indents.map((indent) => ({
@@ -260,6 +264,7 @@ export class PurchaseOrdersService {
     await this.access.assertScreenPermission(user, 'Purchase Order', 'view');
     const where = await this.whereFor(user, query);
     const rows = await this.prisma.purchaseOrder.findMany({
+      relationLoadStrategy: 'join',
       where,
       include: { items: true, indent: true, supplier: true, supplierAccount: true },
       orderBy: [{ orderDate: 'desc' }, { orderNo: 'desc' }],
@@ -271,6 +276,7 @@ export class PurchaseOrdersService {
     await this.access.assertScreenPermission(user, 'PO Report', 'view');
     const where = await this.whereFor(user, query);
     const rows = await this.prisma.purchaseOrder.findMany({
+      relationLoadStrategy: 'join',
       where,
       include: { items: true, indent: true, supplier: true, supplierAccount: true },
       orderBy: [{ orderDate: 'desc' }, { orderNo: 'desc' }],

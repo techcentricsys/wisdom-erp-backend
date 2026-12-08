@@ -9,18 +9,21 @@ import {
 
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../database/prisma.service.js';
+import { CacheService } from '../database/cache.service.js';
 import { SYSTEM_ROLE_IDS } from '../access/access-model.js';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 
 const MAX_FAILED_LOGINS = 5;
 const LOCK_DURATION_MS = 60_000;
+const PROFILE_TTL_MS = 30_000;
 
 @Injectable()
 export class AuthService {
   constructor(
     private jwt: JwtService,
     private prisma: PrismaService,
+    private cache: CacheService,
   ) {}
 
   private buildRoleNames(user: any): string[] {
@@ -76,6 +79,7 @@ export class AuthService {
     const email = user.email.trim().toLowerCase();
 
     const existing = await this.prisma.user.findUnique({
+      relationLoadStrategy: 'join',
       where: { email },
       include: {
         userRoles: {
@@ -143,16 +147,22 @@ export class AuthService {
   }
 
   async profile(userId: string) {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      include: {
-        userRoles: {
+    const user = await this.cache.getOrSet(
+      `auth:profile:${userId}`,
+      PROFILE_TTL_MS,
+      () =>
+        this.prisma.user.findUnique({
+          relationLoadStrategy: 'join',
+          where: { id: userId },
           include: {
-            role: true,
+            userRoles: {
+              include: {
+                role: true,
+              },
+            },
           },
-        },
-      },
-    });
+        }),
+    );
 
     if (!user || user.status !== 'ACTIVE') {
       throw new UnauthorizedException('Account is not active.');
@@ -301,6 +311,8 @@ export class AuthService {
         },
         { maxWait: 15_000, timeout: 20_000 },
       );
+
+      this.cache.invalidatePrefixes('auth:', 'access:', 'scope:');
 
       const roles = this.buildRoleNames(result.user);
       const accessToken = this.jwt.sign({

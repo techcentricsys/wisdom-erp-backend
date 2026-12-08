@@ -273,6 +273,7 @@ export class SamplesService {
 
   private async findReceiveOrFail(noOrId: string) {
     const receive = await this.prisma.sampleReceive.findFirst({
+      relationLoadStrategy: 'join',
       where: { OR: [{ no: noOrId }, { id: noOrId }] },
       include: { items: true },
     });
@@ -284,6 +285,7 @@ export class SamplesService {
 
   private async findIssueOrFail(noOrId: string) {
     const issue = await this.prisma.sampleIssue.findFirst({
+      relationLoadStrategy: 'join',
       where: { OR: [{ no: noOrId }, { id: noOrId }] },
       include: { items: true },
     });
@@ -300,6 +302,7 @@ export class SamplesService {
     const q = query.search?.trim();
 
     const rows = await this.prisma.sampleReceive.findMany({
+      relationLoadStrategy: 'join',
       where: {
         ...(scopeIds ? { createdBy: { in: scopeIds } } : {}),
         ...(query.supplier && query.supplier !== 'All'
@@ -517,6 +520,7 @@ export class SamplesService {
     const q = query.search?.trim();
 
     const rows = await this.prisma.sampleIssue.findMany({
+      relationLoadStrategy: 'join',
       where: {
         ...(scopeIds ? { createdBy: { in: scopeIds } } : {}),
         ...(query.customer && query.customer !== 'All'

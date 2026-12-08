@@ -5,13 +5,17 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { CacheService } from '../../database/cache.service.js';
 import { throwCatalogError } from '../catalog-errors.js';
 import { CreateUomDto } from './dto/create-uom.dto.js';
 import { UpdateUomDto } from './dto/update-uom.dto.js';
 
 @Injectable()
 export class UomService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   private validateId(id: string) {
     if (!id?.trim()) {
@@ -21,12 +25,14 @@ export class UomService {
 
   async create(dto: CreateUomDto) {
     try {
-      return await this.prisma.unitOfMeasure.create({
+      const created = await this.prisma.unitOfMeasure.create({
         data: {
           code: dto.code,
           description: dto.description,
         },
       });
+      this.cache.invalidatePrefix('catalog:');
+      return created;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Unit of measure',
@@ -36,11 +42,13 @@ export class UomService {
   }
 
   async findAll() {
-    return this.prisma.unitOfMeasure.findMany({
-      orderBy: {
-        code: 'asc',
-      },
-    });
+    return this.cache.getOrSet('catalog:uoms:all', 60_000, () =>
+      this.prisma.unitOfMeasure.findMany({
+        orderBy: {
+          code: 'asc',
+        },
+      }),
+    );
   }
 
   async findOne(id: string) {
@@ -62,10 +70,12 @@ export class UomService {
     await this.findOne(id);
 
     try {
-      return await this.prisma.unitOfMeasure.update({
+      const updated = await this.prisma.unitOfMeasure.update({
         where: { id },
         data: dto,
       });
+      this.cache.invalidatePrefix('catalog:');
+      return updated;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Unit of measure',
@@ -93,9 +103,11 @@ export class UomService {
     }
 
     try {
-      return await this.prisma.unitOfMeasure.delete({
+      const removed = await this.prisma.unitOfMeasure.delete({
         where: { id },
       });
+      this.cache.invalidatePrefix('catalog:');
+      return removed;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Unit of measure',

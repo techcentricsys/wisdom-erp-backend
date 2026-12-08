@@ -199,6 +199,7 @@ export class FinancialSettlementService {
     const search = q.q?.trim();
 
     const rows = await this.prisma.debitNote.findMany({
+      relationLoadStrategy: 'join',
       where: {
         ...(ids ? { createdBy: { in: ids } } : {}),
         ...(search
@@ -226,6 +227,7 @@ export class FinancialSettlementService {
   async getDebitNote(user: any, idOrNo: string) {
     await this.access.assertScreenPermission(user, 'Debit Note', 'view');
     const row = await this.prisma.debitNote.findFirst({
+      relationLoadStrategy: 'join',
       where: { OR: [{ no: idOrNo }, { id: idOrNo }] },
       include: { lines: true, receiptLines: true },
     });
@@ -423,6 +425,7 @@ export class FinancialSettlementService {
     const search = q.q?.trim();
 
     const rows = await this.prisma.commissionReceipt.findMany({
+      relationLoadStrategy: 'join',
       where: {
         ...(ids ? { createdBy: { in: ids } } : {}),
         ...(search
@@ -449,6 +452,7 @@ export class FinancialSettlementService {
       'view',
     );
     const row = await this.prisma.commissionReceipt.findFirst({
+      relationLoadStrategy: 'join',
       where: { OR: [{ no: idOrNo }, { id: idOrNo }] },
       include: { lines: true },
     });

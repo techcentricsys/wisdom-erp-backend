@@ -1,12 +1,17 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../database/prisma.service.js';
+import { CacheService } from '../database/cache.service.js';
 
-/** Verifies the Bearer token, reloads the user from the DB (so deactivated users are cut off
- *  immediately) and puts it on request.accessUser. */
+const AUTH_USER_TTL_MS = 30_000;
+
 @Injectable()
 export class AccessGuard implements CanActivate {
-  constructor(private readonly jwt: JwtService, private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly jwt: JwtService,
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const req = ctx.switchToHttp().getRequest();
@@ -18,10 +23,16 @@ export class AccessGuard implements CanActivate {
     } catch {
       throw new UnauthorizedException('Session expired. Please log in again.');
     }
-    const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub },
-      include: { userRoles: { include: { role: true } } },
-    });
+    const user = await this.cache.getOrSet(
+      `auth:user:${payload.sub}`,
+      AUTH_USER_TTL_MS,
+      () =>
+        this.prisma.user.findUnique({
+          relationLoadStrategy: 'join',
+          where: { id: payload.sub },
+          include: { userRoles: { include: { role: true } } },
+        }),
+    );
     if (!user || user.status !== 'ACTIVE') throw new UnauthorizedException('Account is not active.');
     req.accessUser = user;
     return true;

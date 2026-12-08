@@ -5,13 +5,17 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { CacheService } from '../../database/cache.service.js';
 import { throwCatalogError } from '../catalog-errors.js';
 import { CreateCategoryDto } from './dto/create-category.dto.js';
 import { UpdateCategoryDto } from './dto/update-category.dto.js';
 
 @Injectable()
 export class CategoryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   private async getCategoryById(id: string) {
     if (!id?.trim()) {
@@ -38,7 +42,7 @@ export class CategoryService {
     }
 
     try {
-      return await this.prisma.itemCategory.create({
+      const created = await this.prisma.itemCategory.create({
         data: {
           code: dto.code,
           name: dto.name,
@@ -50,6 +54,8 @@ export class CategoryService {
           children: true,
         },
       });
+      this.cache.invalidatePrefix('catalog:');
+      return created;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Category',
@@ -59,27 +65,39 @@ export class CategoryService {
   }
 
   async findAll() {
-    return this.prisma.itemCategory.findMany({
-      include: {
-        parent: true,
-        children: true,
-      },
-      orderBy: {
-        name: 'asc',
-      },
-    });
+    return this.cache.getOrSet('catalog:categories:all', 60_000, () =>
+      this.prisma.itemCategory.findMany({
+        relationLoadStrategy: 'join',
+        include: {
+          parent: true,
+          children: true,
+        },
+        orderBy: {
+          name: 'asc',
+        },
+      }),
+    );
   }
 
   async findOne(id: string) {
-    const category = await this.getCategoryById(id);
+    if (!id?.trim()) {
+      throw new BadRequestException('Invalid category ID');
+    }
 
-    return this.prisma.itemCategory.findUnique({
-      where: { id: category.id },
+    const category = await this.prisma.itemCategory.findUnique({
+      relationLoadStrategy: 'join',
+      where: { id },
       include: {
         parent: true,
         children: true,
       },
     });
+
+    if (!category) {
+      throw new NotFoundException('Category not found');
+    }
+
+    return category;
   }
 
   async update(id: string, dto: UpdateCategoryDto) {
@@ -102,7 +120,7 @@ export class CategoryService {
     }
 
     try {
-      return await this.prisma.itemCategory.update({
+      const updated = await this.prisma.itemCategory.update({
         where: { id: existing.id },
         data,
         include: {
@@ -110,6 +128,8 @@ export class CategoryService {
           children: true,
         },
       });
+      this.cache.invalidatePrefix('catalog:');
+      return updated;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Category',
@@ -136,6 +156,7 @@ export class CategoryService {
       await this.prisma.itemCategory.delete({
         where: { id: existing.id },
       });
+      this.cache.invalidatePrefix('catalog:');
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Category',

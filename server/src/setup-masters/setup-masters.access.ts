@@ -1,5 +1,6 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
+import { CacheService } from '../database/cache.service.js';
 import {
   Action,
   BaseRole,
@@ -8,6 +9,8 @@ import {
   SYSTEM_ROLE_IDS,
 } from '../access/access-model.js';
 import { SetupKind } from './dto.js';
+
+const PERM_TTL_MS = 60_000;
 
 export const KIND_TO_SCREEN: Record<SetupKind, string> = {
   department: 'Departments',
@@ -32,7 +35,10 @@ export const KIND_TO_SCREEN: Record<SetupKind, string> = {
 
 @Injectable()
 export class SetupMastersAccess {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   resolveBaseRole(user: any): BaseRole {
     if (user?.baseRole === 'Super Admin') return 'Super Admin';
@@ -90,11 +96,16 @@ export class SetupMastersAccess {
     const roleId =
       user?.userRoles?.[0]?.roleId ?? SYSTEM_ROLE_IDS[baseRole];
 
-    const row = await this.prisma.roleScreenPermission.findUnique({
-      where: {
-        roleId_screenLabel: { roleId, screenLabel },
-      },
-    });
+    const row = await this.cache.getOrSet(
+      `perm:cell:${roleId}:${screenLabel}`,
+      PERM_TTL_MS,
+      () =>
+        this.prisma.roleScreenPermission.findUnique({
+          where: {
+            roleId_screenLabel: { roleId, screenLabel },
+          },
+        }),
+    );
 
     const rawCell = row
       ? {

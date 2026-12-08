@@ -4,21 +4,27 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { CacheService } from '../../database/cache.service.js';
 import { throwCatalogError } from '../catalog-errors.js';
 import { CreateProductTypeDto } from './dto/create-product-type.dto.js';
 import { UpdateProductTypeDto } from './dto/update-product-type.dto.js';
 
 @Injectable()
 export class ProductTypeService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   async create(dto: CreateProductTypeDto) {
     try {
-      return await this.prisma.productType.create({
+      const created = await this.prisma.productType.create({
         data: {
           name: dto.name,
         },
       });
+      this.cache.invalidatePrefix('catalog:');
+      return created;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Product type',
@@ -28,11 +34,13 @@ export class ProductTypeService {
   }
 
   async findAll() {
-    return this.prisma.productType.findMany({
-      orderBy: {
-        name: 'asc',
-      },
-    });
+    return this.cache.getOrSet('catalog:product-types:all', 60_000, () =>
+      this.prisma.productType.findMany({
+        orderBy: {
+          name: 'asc',
+        },
+      }),
+    );
   }
 
   async findOne(id: string) {
@@ -51,10 +59,12 @@ export class ProductTypeService {
     await this.findOne(id);
 
     try {
-      return await this.prisma.productType.update({
+      const updated = await this.prisma.productType.update({
         where: { id },
         data: dto,
       });
+      this.cache.invalidatePrefix('catalog:');
+      return updated;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Product type',
@@ -76,9 +86,11 @@ export class ProductTypeService {
     }
 
     try {
-      return await this.prisma.productType.delete({
+      const removed = await this.prisma.productType.delete({
         where: { id },
       });
+      this.cache.invalidatePrefix('catalog:');
+      return removed;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Product type',

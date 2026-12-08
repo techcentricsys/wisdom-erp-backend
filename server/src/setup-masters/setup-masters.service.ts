@@ -6,6 +6,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
+import { CacheService } from '../database/cache.service.js';
 import {
   CreateSetupMasterDto,
   QuerySetupMasterDto,
@@ -54,28 +55,31 @@ export class SetupMastersService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly access: SetupMastersAccess,
+    private readonly cache: CacheService,
   ) {}
 
   async onModuleInit() {
-    await this.prisma.setupMasterItem.createMany({
-      data: [
-        ...DEFAULT_DEPARTMENTS.map((name) => ({
-          kind: 'department',
-          name,
-          status: 'Active',
-        })),
-        ...DEFAULT_DESIGNATIONS.map((name) => ({
-          kind: 'designation',
-          name,
-          status: 'Active',
-        })),
-      ],
-      skipDuplicates: true,
-    });
+    const [, unitCount] = await Promise.all([
+      this.prisma.setupMasterItem.createMany({
+        data: [
+          ...DEFAULT_DEPARTMENTS.map((name) => ({
+            kind: 'department',
+            name,
+            status: 'Active',
+          })),
+          ...DEFAULT_DESIGNATIONS.map((name) => ({
+            kind: 'designation',
+            name,
+            status: 'Active',
+          })),
+        ],
+        skipDuplicates: true,
+      }),
+      this.prisma.setupMasterItem.count({
+        where: { kind: 'productUnit' },
+      }),
+    ]);
 
-    const unitCount = await this.prisma.setupMasterItem.count({
-      where: { kind: 'productUnit' },
-    });
     if (unitCount === 0) {
       await this.prisma.setupMasterItem.createMany({
         data: DEFAULT_UNITS.map((u) => ({
@@ -290,26 +294,28 @@ export class SetupMastersService implements OnModuleInit {
       orderBy: { createdAt: 'asc' },
     });
 
-    const out = [];
-    for (const r of rows) {
-      const used = await this.usageCount(r.kind as SetupKind, r.name);
-      out.push(this.formatItem(r, used));
-    }
+    const out = await Promise.all(
+      rows.map(async (r) =>
+        this.formatItem(r, await this.usageCount(r.kind as SetupKind, r.name)),
+      ),
+    );
     return out;
   }
 
   async getAllGrouped() {
-    const rows = await this.prisma.setupMasterItem.findMany({
-      orderBy: { createdAt: 'asc' },
-    });
+    return this.cache.getOrSet('setup-masters:all', 60_000, async () => {
+      const rows = await this.prisma.setupMasterItem.findMany({
+        orderBy: { createdAt: 'asc' },
+      });
 
-    const grouped: Record<string, any[]> = {};
-    for (const k of SETUP_KINDS) grouped[k] = [];
-    for (const r of rows) {
-      if (!grouped[r.kind]) grouped[r.kind] = [];
-      grouped[r.kind].push(this.formatItem(r));
-    }
-    return grouped;
+      const grouped: Record<string, any[]> = {};
+      for (const k of SETUP_KINDS) grouped[k] = [];
+      for (const r of rows) {
+        if (!grouped[r.kind]) grouped[r.kind] = [];
+        grouped[r.kind].push(this.formatItem(r));
+      }
+      return grouped;
+    });
   }
 
   async create(user: any, dto: CreateSetupMasterDto) {
@@ -338,6 +344,7 @@ export class SetupMastersService implements OnModuleInit {
       },
     });
 
+    this.cache.invalidatePrefix('setup-masters:');
     return this.formatItem(created, 0);
   }
 
@@ -384,6 +391,7 @@ export class SetupMastersService implements OnModuleInit {
     });
 
     const used = await this.usageCount(kind, updated.name);
+    this.cache.invalidatePrefix('setup-masters:');
     return this.formatItem(updated, used);
   }
 
@@ -410,26 +418,29 @@ export class SetupMastersService implements OnModuleInit {
     }
 
     await this.prisma.setupMasterItem.delete({ where: { id } });
+    this.cache.invalidatePrefix('setup-masters:');
     return { ok: true, id };
   }
 
   async getMailSetup(user: any) {
     await this.access.assertMasterPermission(user, 'Mail Setup', 'view');
 
-    const row = await this.prisma.mailSetting.findUnique({
-      where: { id: 'default' },
-    });
+    return this.cache.getOrSet('setup-masters:mail', 60_000, async () => {
+      const row = await this.prisma.mailSetting.findUnique({
+        where: { id: 'default' },
+      });
 
-    return {
-      senderName: row?.senderName ?? '',
-      senderEmail: row?.senderEmail ?? '',
-      host: row?.host ?? '',
-      port: row?.port ?? '',
-      security: row?.security ?? 'TLS',
-      username: row?.username ?? '',
-      password: row?.password ?? '',
-      signature: row?.signature ?? '',
-    };
+      return {
+        senderName: row?.senderName ?? '',
+        senderEmail: row?.senderEmail ?? '',
+        host: row?.host ?? '',
+        port: row?.port ?? '',
+        security: row?.security ?? 'TLS',
+        username: row?.username ?? '',
+        password: row?.password ?? '',
+        signature: row?.signature ?? '',
+      };
+    });
   }
 
   async saveMailSetup(user: any, dto: SaveMailSetupDto) {
@@ -452,6 +463,7 @@ export class SetupMastersService implements OnModuleInit {
       update: data,
       create: { id: 'default', ...data },
     });
+    this.cache.invalidatePrefix('setup-masters:');
 
     return {
       senderName: saved.senderName,

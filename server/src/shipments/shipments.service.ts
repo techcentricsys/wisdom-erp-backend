@@ -292,6 +292,7 @@ export class ShipmentsService {
 
   private async findShipmentOrFail(noOrId: string) {
     const shipment = await this.prisma.tradeShipment.findFirst({
+      relationLoadStrategy: 'join',
       where: { OR: [{ no: noOrId }, { id: noOrId }] },
       include: { items: true },
     });
@@ -313,6 +314,7 @@ export class ShipmentsService {
     if (query.to?.trim()) dateFilter.lte = query.to.trim();
 
     const rows = await this.prisma.tradeShipment.findMany({
+      relationLoadStrategy: 'join',
       where: {
         ...(Object.keys(dateFilter).length ? { shipmentDate: dateFilter } : {}),
         ...(query.indentNo ? { indentNo: query.indentNo } : {}),
@@ -372,6 +374,7 @@ export class ShipmentsService {
     if (query.to?.trim()) dateFilter.lte = query.to.trim();
 
     const rows = await this.prisma.tradeShipment.findMany({
+      relationLoadStrategy: 'join',
       where: {
         ...(Object.keys(dateFilter).length ? { shipmentDate: dateFilter } : {}),
         ...(query.supplier && query.supplier !== 'All'
@@ -645,10 +648,15 @@ export class ShipmentsService {
     );
 
     const scopeIds = await this.access.resolveScopeUserIds(user);
-    const shippedIndents = await this.prisma.tradeShipment.findMany({
-      select: { indentNo: true, shipmentDate: true },
-      orderBy: { shipmentDate: 'desc' },
-    });
+    const [shippedIndents, existingDocs] = await Promise.all([
+      this.prisma.tradeShipment.findMany({
+        select: { indentNo: true, shipmentDate: true },
+        orderBy: { shipmentDate: 'desc' },
+      }),
+      this.prisma.shipmentDocument.findMany({
+        select: { indentNo: true },
+      }),
+    ]);
 
     const lastShipByIndent = new Map<string, string>();
     for (const s of shippedIndents) {
@@ -657,9 +665,6 @@ export class ShipmentsService {
       }
     }
 
-    const existingDocs = await this.prisma.shipmentDocument.findMany({
-      select: { indentNo: true },
-    });
     const docSet = new Set(existingDocs.map((d) => d.indentNo));
 
     const pendingNos = Array.from(lastShipByIndent.keys()).filter(

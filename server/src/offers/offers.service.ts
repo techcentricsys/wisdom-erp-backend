@@ -172,6 +172,7 @@ export class OffersService {
 
   private async findOfferOrFail(noOrId: string) {
     const offer = await this.prisma.offer.findFirst({
+      relationLoadStrategy: 'join',
       where: { OR: [{ no: noOrId }, { id: noOrId }] },
       include: { items: true },
     });
@@ -206,6 +207,7 @@ export class OffersService {
     };
 
     const rows = await this.prisma.offer.findMany({
+      relationLoadStrategy: 'join',
       where,
       include: { items: true },
       orderBy: { createdAt: 'desc' },
@@ -222,10 +224,34 @@ export class OffersService {
       ? { createdBy: { in: scopeIds } }
       : {};
 
-    const allScoped = await this.prisma.offer.findMany({
-      where: baseWhere,
-      select: { approvalStatus: true },
-    });
+    const q = query.search?.trim();
+    const [allScoped, rows] = await Promise.all([
+      this.prisma.offer.findMany({
+        where: baseWhere,
+        select: { approvalStatus: true },
+      }),
+      this.prisma.offer.findMany({
+        relationLoadStrategy: 'join',
+        where: {
+          ...baseWhere,
+          ...(query.approval ? { approvalStatus: query.approval } : {}),
+          ...(query.status ? { status: query.status } : {}),
+          ...(q
+            ? {
+                OR: [
+                  { no: { contains: q, mode: 'insensitive' } },
+                  { inquiryNo: { contains: q, mode: 'insensitive' } },
+                  { customer: { contains: q, mode: 'insensitive' } },
+                  { supplier: { contains: q, mode: 'insensitive' } },
+                  { salesperson: { contains: q, mode: 'insensitive' } },
+                ],
+              }
+            : {}),
+        },
+        include: { items: true },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
 
     const stats = {
       total: allScoped.length,
@@ -233,28 +259,6 @@ export class OffersService {
       approved: allScoped.filter((o) => o.approvalStatus === 'Approved').length,
       rejected: allScoped.filter((o) => o.approvalStatus === 'Rejected').length,
     };
-
-    const q = query.search?.trim();
-    const rows = await this.prisma.offer.findMany({
-      where: {
-        ...baseWhere,
-        ...(query.approval ? { approvalStatus: query.approval } : {}),
-        ...(query.status ? { status: query.status } : {}),
-        ...(q
-          ? {
-              OR: [
-                { no: { contains: q, mode: 'insensitive' } },
-                { inquiryNo: { contains: q, mode: 'insensitive' } },
-                { customer: { contains: q, mode: 'insensitive' } },
-                { supplier: { contains: q, mode: 'insensitive' } },
-                { salesperson: { contains: q, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
-      },
-      include: { items: true },
-      orderBy: { createdAt: 'desc' },
-    });
 
     return {
       stats,

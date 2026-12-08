@@ -1,5 +1,6 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
+import { CacheService } from '../database/cache.service.js';
 import {
   Action,
   BaseRole,
@@ -8,9 +9,14 @@ import {
   SYSTEM_ROLE_IDS,
 } from '../access/access-model.js';
 
+const PERM_TTL_MS = 60_000;
+
 @Injectable()
 export class ShipmentsAccess {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   resolveBaseRole(user: any): BaseRole {
     if (user?.baseRole === 'Super Admin') return 'Super Admin';
@@ -46,11 +52,16 @@ export class ShipmentsAccess {
     const roleId =
       user?.userRoles?.[0]?.roleId ?? SYSTEM_ROLE_IDS[baseRole];
 
-    const row = await this.prisma.roleScreenPermission.findUnique({
-      where: {
-        roleId_screenLabel: { roleId, screenLabel },
-      },
-    });
+    const row = await this.cache.getOrSet(
+      `perm:cell:${roleId}:${screenLabel}`,
+      PERM_TTL_MS,
+      () =>
+        this.prisma.roleScreenPermission.findUnique({
+          where: {
+            roleId_screenLabel: { roleId, screenLabel },
+          },
+        }),
+    );
 
     const rawCell = row
       ? {
@@ -75,23 +86,25 @@ export class ShipmentsAccess {
     if (baseRole === 'Super Admin') return null;
     if (baseRole === 'Local User') return [user.id];
 
-    const allUsers = await this.prisma.user.findMany({
-      select: { id: true, managerId: true },
-    });
+    return this.cache.getOrSet(`scope:team:${user.id}`, PERM_TTL_MS, async () => {
+      const allUsers = await this.prisma.user.findMany({
+        select: { id: true, managerId: true },
+      });
 
-    const team = new Set<string>([user.id]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const u of allUsers) {
-        if (u.managerId && team.has(u.managerId) && !team.has(u.id)) {
-          team.add(u.id);
-          changed = true;
+      const team = new Set<string>([user.id]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const u of allUsers) {
+          if (u.managerId && team.has(u.managerId) && !team.has(u.id)) {
+            team.add(u.id);
+            changed = true;
+          }
         }
       }
-    }
 
-    return Array.from(team);
+      return Array.from(team);
+    });
   }
 
   async resolveEffectiveOwner(

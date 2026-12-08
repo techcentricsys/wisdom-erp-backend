@@ -4,13 +4,17 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { CacheService } from '../../database/cache.service.js';
 import { throwCatalogError } from '../catalog-errors.js';
 import { CreateSupplierDto } from './dto/create-supplier.dto.js';
 import { UpdateSupplierDto } from './dto/update-supplier.dto.js';
 
 @Injectable()
 export class SupplierService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   private validateId(id: string) {
     if (!id?.trim()) {
@@ -20,9 +24,11 @@ export class SupplierService {
 
   async create(dto: CreateSupplierDto) {
     try {
-      return await this.prisma.supplier.create({
+      const created = await this.prisma.supplier.create({
         data: dto,
       });
+      this.cache.invalidatePrefixes('catalog:', 'inquiries:options:');
+      return created;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Supplier',
@@ -32,24 +38,28 @@ export class SupplierService {
   }
 
   async findAll() {
-    return this.prisma.supplier.findMany({
-      include: {
-        items: {
-          include: {
-            item: true,
+    return this.cache.getOrSet('catalog:suppliers:all', 60_000, () =>
+      this.prisma.supplier.findMany({
+        relationLoadStrategy: 'join',
+        include: {
+          items: {
+            include: {
+              item: true,
+            },
           },
         },
-      },
-      orderBy: {
-        name: 'asc',
-      },
-    });
+        orderBy: {
+          name: 'asc',
+        },
+      }),
+    );
   }
 
   async findOne(id: string) {
     this.validateId(id);
 
     const supplier = await this.prisma.supplier.findUnique({
+      relationLoadStrategy: 'join',
       where: { id },
       include: {
         items: {
@@ -72,10 +82,12 @@ export class SupplierService {
     await this.findOne(id);
 
     try {
-      return await this.prisma.supplier.update({
+      const updated = await this.prisma.supplier.update({
         where: { id },
         data: dto,
       });
+      this.cache.invalidatePrefixes('catalog:', 'inquiries:options:');
+      return updated;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Supplier',
@@ -89,12 +101,14 @@ export class SupplierService {
     await this.findOne(id);
 
     try {
-      return await this.prisma.supplier.update({
+      const removed = await this.prisma.supplier.update({
         where: { id },
         data: {
           isActive: false,
         },
       });
+      this.cache.invalidatePrefixes('catalog:', 'inquiries:options:');
+      return removed;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Supplier',

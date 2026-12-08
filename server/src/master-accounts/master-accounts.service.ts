@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service.js';
+import { CacheService } from '../database/cache.service.js';
 import {
   AccountType,
   AssignCustomerDto,
@@ -38,7 +39,12 @@ export class MasterAccountsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly access: MasterAccountsAccess,
+    private readonly cache: CacheService,
   ) {}
+
+  private invalidateMasterCaches() {
+    this.cache.invalidatePrefixes('master-accounts:', 'inquiries:options:', 'setup-masters:');
+  }
 
   private async generateCode(type: AccountType, customCode?: string): Promise<string> {
     if (customCode?.trim()) {
@@ -218,11 +224,23 @@ export class MasterAccountsService {
         : {}),
     };
 
-    return this.prisma.masterAccount.findMany({
-      where,
-      include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
-      orderBy: { createdAt: 'desc' },
-    });
+    const runQuery = () =>
+      this.prisma.masterAccount.findMany({
+        relationLoadStrategy: 'join',
+        where,
+        include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
+        orderBy: { createdAt: 'desc' },
+      });
+
+    if (!q) {
+      return this.cache.getOrSet(
+        `master-accounts:list:${query.type ?? 'all'}:${query.status ?? 'all'}:${query.category ?? 'all'}`,
+        30_000,
+        runQuery,
+      );
+    }
+
+    return runQuery();
   }
 
   async getAccountList(user: any, query: QueryMasterAccountDto) {
@@ -239,50 +257,65 @@ export class MasterAccountsService {
       type: { in: ['Supplier', 'Customer'] },
     };
 
-    const allParties = await this.prisma.masterAccount.findMany({
-      where: baseWhere,
-      select: { type: true },
-    });
+    const runQuery = async () => {
+      const [allParties, items] = await Promise.all([
+        this.prisma.masterAccount.findMany({
+          where: baseWhere,
+          select: { type: true },
+        }),
+        this.prisma.masterAccount.findMany({
+          relationLoadStrategy: 'join',
+          where: {
+            ...baseWhere,
+            type: { in: allowedTypes },
+            ...(query.status ? { status: query.status } : {}),
+            ...(q
+              ? {
+                  OR: [
+                    { name: { contains: q, mode: 'insensitive' } },
+                    { code: { contains: q, mode: 'insensitive' } },
+                    { category: { contains: q, mode: 'insensitive' } },
+                    { tag: { contains: q, mode: 'insensitive' } },
+                    { city: { contains: q, mode: 'insensitive' } },
+                    { originCountry: { contains: q, mode: 'insensitive' } },
+                    { phone: { contains: q, mode: 'insensitive' } },
+                    { email: { contains: q, mode: 'insensitive' } },
+                  ],
+                }
+              : {}),
+          },
+          include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]);
 
-    const suppliersCount = allParties.filter((a) => a.type === 'Supplier').length;
-    const customersCount = allParties.filter((a) => a.type === 'Customer').length;
+      const suppliersCount = allParties.filter((a) => a.type === 'Supplier').length;
+      const customersCount = allParties.filter((a) => a.type === 'Customer').length;
 
-    const items = await this.prisma.masterAccount.findMany({
-      where: {
-        ...baseWhere,
-        type: { in: allowedTypes },
-        ...(query.status ? { status: query.status } : {}),
-        ...(q
-          ? {
-              OR: [
-                { name: { contains: q, mode: 'insensitive' } },
-                { code: { contains: q, mode: 'insensitive' } },
-                { category: { contains: q, mode: 'insensitive' } },
-                { tag: { contains: q, mode: 'insensitive' } },
-                { city: { contains: q, mode: 'insensitive' } },
-                { originCountry: { contains: q, mode: 'insensitive' } },
-                { phone: { contains: q, mode: 'insensitive' } },
-                { email: { contains: q, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
-      },
-      include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    return {
-      stats: {
-        total: suppliersCount + customersCount,
-        suppliers: suppliersCount,
-        customers: customersCount,
-      },
-      items,
+      return {
+        stats: {
+          total: suppliersCount + customersCount,
+          suppliers: suppliersCount,
+          customers: customersCount,
+        },
+        items,
+      };
     };
+
+    if (!q) {
+      return this.cache.getOrSet(
+        `master-accounts:account-list:${query.type ?? 'all'}:${query.status ?? 'all'}`,
+        30_000,
+        runQuery,
+      );
+    }
+
+    return runQuery();
   }
 
   async getById(user: any, id: string) {
     const account = await this.prisma.masterAccount.findUnique({
+      relationLoadStrategy: 'join',
       where: { id },
       include: { bankDetails: { orderBy: { createdAt: 'asc' } } },
     });
@@ -334,6 +367,7 @@ export class MasterAccountsService {
     });
 
     await this.syncAccountToDownstream(created);
+    this.invalidateMasterCaches();
     return created;
   }
 
@@ -394,6 +428,7 @@ export class MasterAccountsService {
     });
 
     await this.syncAccountToDownstream(updated, existing.name);
+    this.invalidateMasterCaches();
     return updated;
   }
 
@@ -404,26 +439,29 @@ export class MasterAccountsService {
     await this.access.assertScreenPermission(user, existing.type, 'delete');
 
     await this.prisma.masterAccount.delete({ where: { id } });
+    this.invalidateMasterCaches();
     return { ok: true, id };
   }
 
   async listCustomerAssignments(user: any) {
     await this.access.assertScreenPermission(user, 'Customer Assignment', 'view');
 
-    return this.prisma.masterAccount.findMany({
-      where: {
-        type: 'Customer',
-      },
-      select: {
-        id: true,
-        code: true,
-        name: true,
-        salesperson: true,
-        commercialPerson: true,
-        status: true,
-      },
-      orderBy: { name: 'asc' },
-    });
+    return this.cache.getOrSet('master-accounts:assignments', 30_000, () =>
+      this.prisma.masterAccount.findMany({
+        where: {
+          type: 'Customer',
+        },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          salesperson: true,
+          commercialPerson: true,
+          status: true,
+        },
+        orderBy: { name: 'asc' },
+      }),
+    );
   }
 
   async assignCustomer(user: any, id: string, dto: AssignCustomerDto) {
@@ -435,7 +473,7 @@ export class MasterAccountsService {
       throw new BadRequestException('Assignments can only be set on Customer accounts.');
     }
 
-    return this.prisma.masterAccount.update({
+    const updated = await this.prisma.masterAccount.update({
       where: { id },
       data: {
         salesperson: clean(dto.salesperson),
@@ -449,5 +487,7 @@ export class MasterAccountsService {
         commercialPerson: true,
       },
     });
+    this.invalidateMasterCaches();
+    return updated;
   }
 }

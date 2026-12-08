@@ -5,13 +5,17 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { CacheService } from '../../database/cache.service.js';
 import { throwCatalogError } from '../catalog-errors.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
 
 @Injectable()
 export class ProductService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: CacheService,
+  ) {}
 
   private readonly productRelations = {
     category: true,
@@ -66,7 +70,7 @@ export class ProductService {
     });
 
     try {
-      return await this.prisma.item.create({
+      const created = await this.prisma.item.create({
         data: {
           ...productData,
           suppliers: suppliers?.length
@@ -86,6 +90,8 @@ export class ProductService {
         },
         include: this.productRelations,
       });
+      this.cache.invalidatePrefixes('catalog:', 'inquiries:options:');
+      return created;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Product',
@@ -95,18 +101,22 @@ export class ProductService {
   }
 
   async findAll() {
-    return this.prisma.item.findMany({
-      include: this.productRelations,
-      orderBy: {
-        name: 'asc',
-      },
-    });
+    return this.cache.getOrSet('catalog:products:all', 60_000, () =>
+      this.prisma.item.findMany({
+        relationLoadStrategy: 'join',
+        include: this.productRelations,
+        orderBy: {
+          name: 'asc',
+        },
+      }),
+    );
   }
 
   async findOne(id: string) {
     this.validateId(id);
 
     const product = await this.prisma.item.findUnique({
+      relationLoadStrategy: 'join',
       where: { id },
       include: this.productRelations,
     });
@@ -153,7 +163,7 @@ export class ProductService {
     });
 
     try {
-      return await this.prisma.item.update({
+      const updated = await this.prisma.item.update({
         where: { id },
         data: {
           ...productData,
@@ -186,6 +196,8 @@ export class ProductService {
         },
         include: this.productRelations,
       });
+      this.cache.invalidatePrefixes('catalog:', 'inquiries:options:');
+      return updated;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Product',
@@ -212,9 +224,11 @@ export class ProductService {
     }
 
     try {
-      return await this.prisma.item.delete({
+      const removed = await this.prisma.item.delete({
         where: { id },
       });
+      this.cache.invalidatePrefixes('catalog:', 'inquiries:options:');
+      return removed;
     } catch (error) {
       throwCatalogError(error, {
         entity: 'Product',
